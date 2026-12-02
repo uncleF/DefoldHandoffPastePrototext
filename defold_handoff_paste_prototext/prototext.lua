@@ -1,507 +1,658 @@
 local Prototext = {}
 
-local DEFAULT_FIELD_ORDER = {
-  "script",
-  "background_color",
-  "fonts",
-  "textures",
-  "materials",
-  "layers",
-  "layouts",
-  "nodes"
+---@class PrototextScalar
+---@field kind "scalar"
+---@field type "string"|"number"|"bool"|"identifier"
+---@field value string|number|boolean
+---@field source string?
+
+---@class PrototextEntry
+---@field key string
+---@field value PrototextScalar|PrototextMessage
+
+---@class PrototextMessage
+---@field kind "message"
+---@field entries PrototextEntry[]
+
+---@class PrototextToken
+---@field kind "string"|"number"|"identifier"|"symbol"|"end"
+---@field value any
+---@field source string
+---@field position integer
+
+local INDENTATION = "  "
+
+local SIMPLE_ESCAPES = {
+  a = "\a",
+  b = "\b",
+  f = "\f",
+  n = "\n",
+  r = "\r",
+  t = "\t",
+  v = "\v",
+  ["\\"] = "\\",
+  ["'"] = "'",
+  ['"'] = '"',
+  ["?"] = "?",
 }
 
-local function tokenize(s)
+local ESCAPED_CHARACTERS = {
+  ["\a"] = "\\a",
+  ["\b"] = "\\b",
+  ["\f"] = "\\f",
+  ["\n"] = "\\n",
+  ["\r"] = "\\r",
+  ["\t"] = "\\t",
+  ["\v"] = "\\v",
+  ["\\"] = "\\\\",
+  ["'"] = "\\'",
+  ['"'] = '\\"',
+}
+
+local SPECIAL_FLOAT_VALUES = {
+  inf = math.huge,
+  infinity = math.huge,
+  nan = 0 / 0,
+}
+
+local SYMBOLS = {
+  ["{"] = true,
+  ["}"] = true,
+  ["<"] = true,
+  [">"] = true,
+  [":"] = true,
+  ["["] = true,
+  ["]"] = true,
+  [","] = true,
+  [";"] = true,
+}
+
+local CLOSING_SYMBOLS = {
+  ["{"] = "}",
+  ["<"] = ">",
+}
+
+---@param text string
+---@param position integer
+---@return integer
+local function line_number_at(text, position)
+  local line_number = 1
+  for _ in text:sub(1, position - 1):gmatch("\n") do
+    line_number = line_number + 1
+  end
+  return line_number
+end
+
+---@param text string
+---@param position integer
+---@param message string
+---@return string
+local function format_error(text, position, message)
+  return "line " .. line_number_at(text, position) .. ": " .. message
+end
+
+---@param text string
+---@param position integer
+---@return integer
+local function skip_whitespace_and_comments(text, position)
+  while position <= #text do
+    local whitespace_end = select(2, text:find("^%s+", position))
+    if whitespace_end then
+      position = whitespace_end + 1
+    elseif text:sub(position, position) == "#" then
+      local line_end = text:find("\n", position, true)
+      position = line_end and line_end + 1 or #text + 1
+    else
+      return position
+    end
+  end
+  return position
+end
+
+---@param text string
+---@param backslash_position integer
+---@return string?, integer|string
+local function decode_escape(text, backslash_position)
+  local escape_position = backslash_position + 1
+  local escape_character = text:sub(escape_position, escape_position)
+
+  local octal_digits = text:match("^[0-7][0-7]?[0-7]?", escape_position)
+  if octal_digits then
+    local byte = tonumber(octal_digits, 8)
+    if byte > 255 then
+      return nil, "octal escape \\" .. octal_digits .. " is out of range"
+    end
+    return string.char(byte), escape_position + #octal_digits
+  end
+
+  if escape_character == "x" or escape_character == "X" then
+    local hexadecimal_digits = text:match("^%x%x?", escape_position + 1)
+    if not hexadecimal_digits then
+      return nil, "\\x escape without hexadecimal digits"
+    end
+    return string.char(tonumber(hexadecimal_digits, 16)), escape_position + 1 + #hexadecimal_digits
+  end
+
+  local simple_escape = SIMPLE_ESCAPES[escape_character]
+  if simple_escape then
+    return simple_escape, escape_position + 1
+  end
+
+  return nil, "unsupported escape \\" .. escape_character
+end
+
+---@param text string
+---@param start_position integer
+---@return PrototextToken?, integer|string
+local function read_string_token(text, start_position)
+  local quote = text:sub(start_position, start_position)
+  local parts = {}
+  local position = start_position + 1
+
+  while position <= #text do
+    local character = text:sub(position, position)
+    if character == quote then
+      local token = {
+        kind = "string",
+        value = table.concat(parts),
+        source = text:sub(start_position, position),
+        position = start_position,
+      }
+      return token, position + 1
+    elseif character == "\n" then
+      break
+    elseif character == "\\" then
+      local decoded, next_position_or_error = decode_escape(text, position)
+      if not decoded then
+        return nil, format_error(text, position, next_position_or_error)
+      end
+      parts[#parts + 1] = decoded
+      position = next_position_or_error
+    else
+      parts[#parts + 1] = character
+      position = position + 1
+    end
+  end
+
+  return nil, format_error(text, start_position, "unterminated string")
+end
+
+---@param source string
+---@return number?
+local function parse_number_source(source)
+  local is_hexadecimal = source:find("^[%-+]?0[xX]") ~= nil
+  local without_suffix = is_hexadecimal and source or source:gsub("[fF]$", "")
+  return tonumber(without_suffix)
+end
+
+---@param text string
+---@param start_position integer
+---@return PrototextToken?, integer|string
+local function read_number_token(text, start_position)
+  local word = text:match("^[%-+]?[%d%.][%w%.]*", start_position)
+  if word and word:find("[eE]$") then
+    local exponent = text:match("^[%-+]%d+[fF]?", start_position + #word)
+    word = exponent and word .. exponent or word
+  end
+
+  local value = parse_number_source(word)
+  if value == nil then
+    return nil, format_error(text, start_position, "invalid number '" .. word .. "'")
+  end
+  return { kind = "number", value = value, source = word, position = start_position }, start_position + #word
+end
+
+---@param text string
+---@param start_position integer
+---@return PrototextToken?, integer|string
+local function read_word_token(text, start_position)
+  local sign, word = text:match("^([%-+]?)([%a_][%w_%.]*)", start_position)
+  local source = sign .. word
+  local special_value = SPECIAL_FLOAT_VALUES[word:lower()]
+
+  if special_value then
+    local value = sign == "-" and -special_value or special_value
+    return { kind = "number", value = value, source = source, position = start_position }, start_position + #source
+  end
+  if sign ~= "" then
+    return nil, format_error(text, start_position, "unexpected sign before '" .. word .. "'")
+  end
+  return { kind = "identifier", value = word, source = word, position = start_position }, start_position + #word
+end
+
+---@param text string
+---@param position integer
+---@return PrototextToken?, integer|string
+local function read_token(text, position)
+  local character = text:sub(position, position)
+  if SYMBOLS[character] then
+    return { kind = "symbol", value = character, source = character, position = position }, position + 1
+  elseif character == '"' or character == "'" then
+    return read_string_token(text, position)
+  elseif text:find("^[%-+]?[%d%.]", position) then
+    return read_number_token(text, position)
+  elseif text:find("^[%-+]?[%a_]", position) then
+    return read_word_token(text, position)
+  end
+  return nil, format_error(text, position, "unexpected character '" .. character .. "'")
+end
+
+---@param text string
+---@return PrototextToken[]?, string?
+local function tokenize(text)
   local tokens = {}
-  local n = #s
-  local i = 1
+  local position = skip_whitespace_and_comments(text, 1)
 
-  local function push(kind, value)
-    tokens[#tokens + 1] = { kind = kind, value = value }
-  end
-
-  local function is_space(c)
-    return c == " " or c == "\t" or c == "\n" or c == "\r"
-  end
-
-  local function is_ident_start(c)
-    local b = string.byte(c)
-    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or c == "_"
-  end
-
-  local function is_ident_char(c)
-    local b = string.byte(c)
-    return (b >= 65 and b <= 90)
-        or (b >= 97 and b <= 122)
-        or (b >= 48 and b <= 57)
-        or c == "_" or c == "."
-        or c == "-"
-  end
-
-  local function is_digit(c)
-    local b = string.byte(c)
-    return b >= 48 and b <= 57
-  end
-
-  local function skip_whitespace_and_comments()
-    while i <= n do
-      local c = s:sub(i, i)
-      if is_space(c) then
-        i = i + 1
-      elseif c == "#" then
-        i = i + 1
-        while i <= n and s:sub(i, i) ~= "\n" do i = i + 1 end
-      elseif c == "/" and s:sub(i, i + 1) == "//" then
-        i = i + 2
-        while i <= n and s:sub(i, i) ~= "\n" do i = i + 1 end
-      else
-        break
-      end
+  while position <= #text do
+    local token, next_position_or_error = read_token(text, position)
+    if not token then
+      return nil, next_position_or_error
     end
+    tokens[#tokens + 1] = token
+    position = skip_whitespace_and_comments(text, next_position_or_error)
   end
 
-  local function read_string()
-    i = i + 1
-    local out = {}
-    while i <= n do
-      local c = s:sub(i, i)
-      if c == '"' then
-        i = i + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local nxt = s:sub(i + 1, i + 1)
-        if nxt == "n" then
-          out[#out + 1] = "\n"; i = i + 2
-        elseif nxt == "r" then
-          out[#out + 1] = "\r"; i = i + 2
-        elseif nxt == "t" then
-          out[#out + 1] = "\t"; i = i + 2
-        elseif nxt == "\\" then
-          out[#out + 1] = "\\"; i = i + 2
-        elseif nxt == '"' then
-          out[#out + 1] = '"'; i = i + 2
-        else
-          if nxt ~= "" then
-            out[#out + 1] = nxt
-            i = i + 2
-          else
-            i = i + 1
-          end
-        end
-      else
-        out[#out + 1] = c
-        i = i + 1
-      end
-    end
-    return table.concat(out)
-  end
-
-  local function read_number_or_ident_minus()
-    local start = i
-    local c = s:sub(i, i)
-
-    if c == "-" or c == "+" then
-      i = i + 1
-      c = s:sub(i, i)
-    end
-
-    local saw_digit = false
-    while i <= n and is_digit(s:sub(i, i)) do
-      saw_digit = true
-      i = i + 1
-    end
-
-    if i <= n and s:sub(i, i) == "." then
-      i = i + 1
-      while i <= n and is_digit(s:sub(i, i)) do
-        saw_digit = true
-        i = i + 1
-      end
-    end
-
-    if i <= n then
-      local e = s:sub(i, i)
-      if e == "e" or e == "E" then
-        local j = i + 1
-        local sign = s:sub(j, j)
-        if sign == "-" or sign == "+" then j = j + 1 end
-        local any = false
-        while j <= n and is_digit(s:sub(j, j)) do
-          any = true
-          j = j + 1
-        end
-        if any then i = j end
-      end
-    end
-
-    local lex = s:sub(start, i - 1)
-    if saw_digit then
-      push("number", lex)
-    else
-      push("ident", lex)
-    end
-  end
-
-  local function read_ident()
-    local start = i
-    i = i + 1
-    while i <= n and is_ident_char(s:sub(i, i)) do
-      i = i + 1
-    end
-    push("ident", s:sub(start, i - 1))
-  end
-
-  while true do
-    skip_whitespace_and_comments()
-    if i > n then break end
-
-    local c = s:sub(i, i)
-    if c == "{" or c == "}" or c == ":" then
-      push("symbol", c)
-      i = i + 1
-    elseif c == '"' then
-      local str = read_string()
-      push("string", str)
-    elseif c == "-" or c == "+" then
-      read_number_or_ident_minus()
-    elseif is_digit(c) then
-      read_number_or_ident_minus()
-    elseif is_ident_start(c) then
-      read_ident()
-    else
-      i = i + 1
-    end
-  end
-
-  push("eof", "")
+  tokens[#tokens + 1] = { kind = "end", value = "", source = "", position = #text + 1 }
   return tokens
 end
 
-local function parse_tokens(tokens)
-  local pos = 1
+---@param entries PrototextEntry[]?
+---@return PrototextMessage
+function Prototext.message(entries)
+  return { kind = "message", entries = entries or {} }
+end
 
-  local function peek()
-    return tokens[pos]
+---@param value string
+---@return PrototextScalar
+function Prototext.string_scalar(value)
+  return { kind = "scalar", type = "string", value = value }
+end
+
+---@param token PrototextToken
+---@return PrototextScalar
+local function scalar_from_token(token)
+  if token.kind == "identifier" and (token.value == "true" or token.value == "false") then
+    return { kind = "scalar", type = "bool", value = token.value == "true", source = token.source }
+  end
+  return { kind = "scalar", type = token.kind, value = token.value, source = token.source }
+end
+
+---@param text string
+---@param tokens PrototextToken[]
+---@return PrototextMessage?, string?
+local function parse_tokens(text, tokens)
+  local index = 1
+
+  local function current_token()
+    return tokens[index]
   end
 
-  local function next_token()
-    local t = tokens[pos]
-    pos = pos + 1
-    return t
+  local function advance()
+    local token = tokens[index]
+    index = index + 1
+    return token
   end
 
-  local function expect(kind, value)
-    local t = next_token()
-    if not t or t.kind ~= kind or (value and t.value ~= value) then
-      return nil, t
-    end
-    return t
+  local function fail(token, message)
+    return nil, format_error(text, token.position, message)
   end
+
+  local function is_symbol(token, symbol)
+    return token.kind == "symbol" and token.value == symbol
+  end
+
+  local parse_message_body
 
   local function parse_scalar()
-    local t = next_token()
-    if t.kind == "string" then
-      return { kind = "scalar", type = "string", value = t.value, raw = t.value }
-    elseif t.kind == "number" then
-      return { kind = "scalar", type = "number", value = tonumber(t.value) or t.value, raw = t.value }
-    elseif t.kind == "ident" then
-      if t.value == "true" or t.value == "false" then
-        return { kind = "scalar", type = "bool", value = (t.value == "true"), raw = t.value }
+    local token = advance()
+    if token.kind == "string" then
+      local values = { token.value }
+      local sources = { token.source }
+      while current_token().kind == "string" do
+        local continuation = advance()
+        values[#values + 1] = continuation.value
+        sources[#sources + 1] = continuation.source
       end
-      return { kind = "scalar", type = "ident", value = t.value, raw = t.value }
+      return { kind = "scalar", type = "string", value = table.concat(values), source = table.concat(sources, " ") }
+    elseif token.kind == "number" or token.kind == "identifier" then
+      return scalar_from_token(token)
     end
-    return { kind = "scalar", type = "ident", value = "", raw = "" }
+    return fail(token, "expected a value, found '" .. token.source .. "'")
   end
 
-  local function parse_message(stop_on_rbrace)
-    local msg = { kind = "msg", fields = {} }
+  local function parse_nested_message()
+    local opening = advance()
+    local closing = CLOSING_SYMBOLS[opening.value]
+    local message, parse_error = parse_message_body(closing)
+    if not message then
+      return nil, parse_error
+    end
+    local closing_token = advance()
+    if not is_symbol(closing_token, closing) then
+      return fail(opening, "missing '" .. closing .. "' for this message")
+    end
+    return message
+  end
 
+  local function parse_value()
+    local token = current_token()
+    if is_symbol(token, "{") or is_symbol(token, "<") then
+      return parse_nested_message()
+    end
+    return parse_scalar()
+  end
+
+  local function parse_list(key, entries)
+    advance()
+    if is_symbol(current_token(), "]") then
+      advance()
+      return true
+    end
     while true do
-      local t = peek()
-      if not t then break end
-      if t.kind == "eof" then break end
-      if stop_on_rbrace and t.kind == "symbol" and t.value == "}" then
-        break
+      local value, parse_error = parse_value()
+      if not value then
+        return nil, parse_error
       end
+      entries[#entries + 1] = { key = key, value = value }
+      local separator = advance()
+      if is_symbol(separator, "]") then
+        return true
+      elseif not is_symbol(separator, ",") then
+        return fail(separator, "expected ',' or ']' in list")
+      end
+    end
+  end
 
-      if t.kind ~= "ident" then
-        next_token()
+  local function parse_entry(entries)
+    local key_token = advance()
+    if key_token.kind ~= "identifier" then
+      return fail(key_token, "expected a field name, found '" .. key_token.source .. "'")
+    end
+
+    local token = current_token()
+    if is_symbol(token, ":") then
+      advance()
+      if is_symbol(current_token(), "[") then
+        return parse_list(key_token.value, entries)
+      end
+      local value, parse_error = parse_value()
+      if not value then
+        return nil, parse_error
+      end
+      entries[#entries + 1] = { key = key_token.value, value = value }
+      return true
+    elseif is_symbol(token, "{") or is_symbol(token, "<") then
+      local message, parse_error = parse_nested_message()
+      if not message then
+        return nil, parse_error
+      end
+      entries[#entries + 1] = { key = key_token.value, value = message }
+      return true
+    end
+    return fail(token, "expected ':' or '{' after '" .. key_token.value .. "'")
+  end
+
+  parse_message_body = function(closing)
+    local entries = {}
+    while true do
+      local token = current_token()
+      if token.kind == "end" then
+        if closing then
+          return fail(token, "unexpected end of text, missing '" .. closing .. "'")
+        end
+        return Prototext.message(entries)
+      elseif closing and is_symbol(token, closing) then
+        return Prototext.message(entries)
+      elseif is_symbol(token, ",") or is_symbol(token, ";") then
+        advance()
       else
-        local key = next_token().value
-        local t2 = peek()
-        if not t2 then break end
-
-        if t2.kind == "symbol" and t2.value == ":" then
-          next_token()
-          local item = parse_scalar()
-          local arr = msg.fields[key]
-          if not arr then
-            arr = {}; msg.fields[key] = arr
-          end
-          arr[#arr + 1] = item
-        elseif t2.kind == "symbol" and t2.value == "{" then
-          next_token()
-          local child = parse_message(true)
-          expect("symbol", "}")
-          local arr = msg.fields[key]
-          if not arr then
-            arr = {}; msg.fields[key] = arr
-          end
-          arr[#arr + 1] = child
-        else
-          next_token()
+        local parsed, parse_error = parse_entry(entries)
+        if not parsed then
+          return nil, parse_error
         end
       end
     end
-
-    return msg
   end
 
-  return parse_message(false)
+  return parse_message_body(nil)
 end
 
+---@param text string
+---@return PrototextMessage?, string?
 function Prototext.parse(text)
-  local toks = tokenize(text or "")
-  return parse_tokens(toks)
+  local tokens, tokenize_error = tokenize(text or "")
+  if not tokens then
+    return nil, tokenize_error
+  end
+  return parse_tokens(text or "", tokens)
 end
 
-local function escape_string(s)
-  s = s:gsub("\\", "\\\\")
-  s = s:gsub('"', '\\"')
-  s = s:gsub("\n", "\\n")
-  s = s:gsub("\r", "\\r")
-  s = s:gsub("\t", "\\t")
-  return s
+---@param byte_value integer
+---@return string
+local function octal_escape(byte_value)
+  local hundreds = math.floor(byte_value / 64)
+  local tens = math.floor(byte_value / 8) % 8
+  local units = byte_value % 8
+  return "\\" .. hundreds .. tens .. units
 end
 
-local function scalar_to_text(scalar)
-  if scalar.type == "string" then
-    return '"' .. escape_string(tostring(scalar.value or "")) .. '"'
+---@param value string
+---@return string
+function Prototext.escape_string(value)
+  local parts = {}
+  for index = 1, #value do
+    local character = value:sub(index, index)
+    local byte_value = character:byte()
+    if ESCAPED_CHARACTERS[character] then
+      parts[#parts + 1] = ESCAPED_CHARACTERS[character]
+    elseif byte_value < 32 or byte_value >= 127 then
+      parts[#parts + 1] = octal_escape(byte_value)
+    else
+      parts[#parts + 1] = character
+    end
+  end
+  return table.concat(parts)
+end
+
+---@param scalar PrototextScalar
+---@return string
+local function serialize_scalar(scalar)
+  if scalar.source then
+    return scalar.source
+  elseif scalar.type == "string" then
+    return '"' .. Prototext.escape_string(tostring(scalar.value)) .. '"'
   elseif scalar.type == "bool" then
-    return (scalar.value and "true" or "false")
-  elseif scalar.type == "number" then
-    if type(scalar.raw) == "string" and scalar.raw ~= "" then return scalar.raw end
-    return tostring(scalar.value)
-  else
-    return tostring(scalar.value or "")
+    return scalar.value and "true" or "false"
   end
+  return tostring(scalar.value)
 end
 
-local function build_order_map(order)
-  local map = {}
-  for i, k in ipairs(order or {}) do map[k] = i end
-  return map
-end
-
-local function sorted_keys(fields, order_map)
-  local keys = {}
-  for k, _ in pairs(fields) do keys[#keys + 1] = k end
-  table.sort(keys, function(a, b)
-    local ia = order_map[a] or 1e9
-    local ib = order_map[b] or 1e9
-    if ia ~= ib then return ia < ib end
-    return a < b
-  end)
-  return keys
-end
-
-local function serialize_message(msg, indent, order_map)
-  indent = indent or ""
-  local out = {}
-
-  local keys = sorted_keys(msg.fields, order_map)
-  for _, key in ipairs(keys) do
-    local arr = msg.fields[key]
-    for _, item in ipairs(arr) do
-      if item.kind == "scalar" then
-        out[#out + 1] = indent .. key .. ": " .. scalar_to_text(item) .. "\n"
-      else
-        out[#out + 1] = indent .. key .. " {\n"
-        out[#out + 1] = serialize_message(item, indent .. "  ", order_map)
-        out[#out + 1] = indent .. "}\n"
-      end
+---@param message PrototextMessage
+---@param indentation string
+---@param lines string[]
+local function append_message_lines(message, indentation, lines)
+  for _, entry in ipairs(message.entries) do
+    if entry.value.kind == "scalar" then
+      lines[#lines + 1] = indentation .. entry.key .. ": " .. serialize_scalar(entry.value) .. "\n"
+    else
+      lines[#lines + 1] = indentation .. entry.key .. " {\n"
+      append_message_lines(entry.value, indentation .. INDENTATION, lines)
+      lines[#lines + 1] = indentation .. "}\n"
     end
   end
-
-  return table.concat(out)
 end
 
-local function get_scalar_item(msg, key)
-  local arr = msg.fields[key]
-  if not arr then return nil end
-  local item = arr[1]
-  if item and item.kind == "scalar" then return item end
+---@param message PrototextMessage
+---@return string
+function Prototext.serialize(message)
+  local lines = {}
+  append_message_lines(message, "", lines)
+  return table.concat(lines)
+end
+
+---@param message PrototextMessage
+---@param key string
+---@return (PrototextScalar|PrototextMessage)[]
+function Prototext.values(message, key)
+  local values = {}
+  for _, entry in ipairs(message.entries) do
+    if entry.key == key then
+      values[#values + 1] = entry.value
+    end
+  end
+  return values
+end
+
+---@param message PrototextMessage
+---@param key string
+---@return PrototextMessage[]
+function Prototext.messages(message, key)
+  local messages = {}
+  for _, value in ipairs(Prototext.values(message, key)) do
+    if value.kind == "message" then
+      messages[#messages + 1] = value
+    end
+  end
+  return messages
+end
+
+---@param message PrototextMessage
+---@param key string
+---@return any
+function Prototext.scalar_value(message, key)
+  for _, entry in ipairs(message.entries) do
+    if entry.key == key and entry.value.kind == "scalar" then
+      return entry.value.value
+    end
+  end
   return nil
 end
 
-local function get_string_scalar(msg, key)
-  local it = get_scalar_item(msg, key)
-  if not it then return nil end
-  return it.value
-end
-
-local function set_string_scalar(msg, key, value)
-  msg.fields[key] = { { kind = "scalar", type = "string", value = value, raw = value } }
-end
-
-local function build_used_id_map(dst_nodes)
-  local used = {}
-  for _, node in ipairs(dst_nodes) do
-    if node.kind == "msg" then
-      local id = get_string_scalar(node, "id")
-      if id and id ~= "" then
-        used[id] = true
-      end
+---@param message PrototextMessage
+---@param key string
+---@return boolean
+function Prototext.has_key(message, key)
+  for _, entry in ipairs(message.entries) do
+    if entry.key == key then
+      return true
     end
   end
-  return used
+  return false
 end
 
-local function resolve_unique_id(base, used)
-  if not used[base] then return base end
-  local idx = 1
-  while true do
-    local candidate = base .. "_" .. idx
-    if not used[candidate] then
-      return candidate
-    end
-    idx = idx + 1
+---@param first PrototextScalar|PrototextMessage
+---@param second PrototextScalar|PrototextMessage
+---@return boolean
+function Prototext.equal(first, second)
+  if first.kind ~= second.kind then
+    return false
+  elseif first.kind == "scalar" then
+    return first.type == second.type and first.value == second.value
+  elseif #first.entries ~= #second.entries then
+    return false
   end
+  for index, entry in ipairs(first.entries) do
+    local other_entry = second.entries[index]
+    if entry.key ~= other_entry.key or not Prototext.equal(entry.value, other_entry.value) then
+      return false
+    end
+  end
+  return true
 end
 
-function Prototext.serialize(msg, field_order)
-  local order_map = build_order_map(field_order or DEFAULT_FIELD_ORDER)
-  local s = serialize_message(msg, "", order_map)
-  if s:sub(-1) ~= "\n" then s = s .. "\n" end
-  return s
-end
-
-function Prototext.get_first_scalar(msg, key)
-  local arr = msg.fields[key]
-  if not arr then return nil end
-  local item = arr[1]
-  if item and item.kind == "scalar" then return item.value, item end
+---@param field_order string[]?
+---@param key string
+---@return integer?
+local function field_order_index(field_order, key)
+  for index, ordered_key in ipairs(field_order or {}) do
+    if ordered_key == key then
+      return index
+    end
+  end
   return nil
 end
 
-function Prototext.set_scalar(msg, key, scalar_type, value, raw)
-  local item = { kind = "scalar", type = scalar_type, value = value, raw = raw }
-  msg.fields[key] = { item }
-end
-
-function Prototext.ensure_scalar(msg, key, scalar_type, value)
-  if not msg.fields[key] then
-    Prototext.set_scalar(msg, key, scalar_type, value)
+---@param entries PrototextEntry[]
+---@param key string
+---@param field_order string[]?
+---@return integer
+local function insertion_position(entries, key, field_order)
+  local key_order = field_order_index(field_order, key)
+  if not key_order then
+    return #entries + 1
   end
-end
 
-function Prototext.append_msg(msg, key, child_msg)
-  local arr = msg.fields[key]
-  if not arr then
-    arr = {}; msg.fields[key] = arr
-  end
-  arr[#arr + 1] = child_msg
-end
-
-function Prototext.items(msg, key)
-  return msg.fields[key] or {}
-end
-
-local function build_seen_by_name(items)
-  local seen = {}
-  for _, it in ipairs(items) do
-    if it.kind == "msg" then
-      local name = Prototext.get_first_scalar(it, "name")
-      if type(name) == "string" and name ~= "" then
-        seen[name] = true
-      end
+  local after_preceding_field = nil
+  local before_following_field = nil
+  for index, entry in ipairs(entries) do
+    local entry_order = field_order_index(field_order, entry.key)
+    if entry_order and entry_order < key_order then
+      after_preceding_field = index + 1
+    elseif entry_order and entry_order > key_order and not before_following_field then
+      before_following_field = index
     end
   end
-  return seen
+  return after_preceding_field or before_following_field or #entries + 1
 end
 
-function Prototext.merge_unique_by_name(dst_msg, src_msg, key)
-  local dst_items = Prototext.items(dst_msg, key)
-  local src_items = Prototext.items(src_msg, key)
-  if #src_items == 0 then return 0 end
-  if #dst_items == 0 then
-    dst_msg.fields[key] = src_items
-    return #src_items
-  end
+---@param message PrototextMessage
+---@param key string
+---@param values (PrototextScalar|PrototextMessage)[]
+---@param field_order string[]?
+---@return PrototextMessage
+function Prototext.with_values(message, key, values, field_order)
+  local entries = {}
+  local inserted = false
 
-  local seen = build_seen_by_name(dst_items)
-  local added = 0
-  for _, it in ipairs(src_items) do
-    if it.kind == "msg" then
-      local name = Prototext.get_first_scalar(it, "name")
-      if type(name) == "string" and name ~= "" and not seen[name] then
-        seen[name] = true
-        dst_items[#dst_items + 1] = it
-        added = added + 1
-      end
+  local function insert_values()
+    for _, value in ipairs(values) do
+      entries[#entries + 1] = { key = key, value = value }
     end
-  end
-  return added
-end
-
-function Prototext.add_nodes(dst_msg, clipboard_msg, parent_id)
-  local incoming = Prototext.items(clipboard_msg, "nodes")
-  if #incoming == 0 then return 0 end
-
-  local dst_nodes = Prototext.items(dst_msg, "nodes")
-  if not dst_msg.fields["nodes"] then
-    dst_msg.fields["nodes"] = dst_nodes
+    inserted = true
   end
 
-  local used = build_used_id_map(dst_nodes)
-
-  local renamed = {}
-
-  for _, node in ipairs(incoming) do
-    if node.kind == "msg" then
-      if parent_id and not node.fields["parent"] then
-        set_string_scalar(node, "parent", parent_id)
+  for _, entry in ipairs(message.entries) do
+    if entry.key == key then
+      if not inserted then
+        insert_values()
       end
-
-      local id_item = get_scalar_item(node, "id")
-      if id_item and id_item.value then
-        local old_id = tostring(id_item.value)
-        if old_id ~= "" then
-          local new_id = resolve_unique_id(old_id, used)
-          if new_id ~= old_id then
-            renamed[old_id] = new_id
-            id_item.value = new_id
-            id_item.raw = new_id
-          end
-          used[new_id] = true
-        end
-      end
+    else
+      entries[#entries + 1] = entry
     end
   end
 
-  if next(renamed) ~= nil then
-    for _, node in ipairs(incoming) do
-      if node.kind == "msg" then
-        local p_item = get_scalar_item(node, "parent")
-        if p_item and p_item.value then
-          local p = tostring(p_item.value)
-          local mapped = renamed[p]
-          if mapped then
-            p_item.value = mapped
-            p_item.raw = mapped
-          end
-        end
-      end
-    end
+  if inserted then
+    return Prototext.message(entries)
   end
 
-  for _, node in ipairs(incoming) do
-    if node.kind == "msg" then
-      dst_nodes[#dst_nodes + 1] = node
-    end
+  local position = insertion_position(entries, key, field_order)
+  local result = {}
+  for index = 1, position - 1 do
+    result[#result + 1] = entries[index]
   end
+  for _, value in ipairs(values) do
+    result[#result + 1] = { key = key, value = value }
+  end
+  for index = position, #entries do
+    result[#result + 1] = entries[index]
+  end
+  return Prototext.message(result)
+end
 
-  return #incoming
+---@param message PrototextMessage
+---@param key string
+---@param value PrototextScalar|PrototextMessage
+---@param field_order string[]?
+---@return PrototextMessage
+function Prototext.with_value(message, key, value, field_order)
+  return Prototext.with_values(message, key, { value }, field_order)
+end
+
+---@param message PrototextMessage
+---@param key string
+---@return PrototextMessage
+function Prototext.without_key(message, key)
+  return Prototext.with_values(message, key, {})
 end
 
 return Prototext

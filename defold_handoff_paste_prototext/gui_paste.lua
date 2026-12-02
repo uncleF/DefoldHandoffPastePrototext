@@ -1,0 +1,495 @@
+local Prototext = require("defold_handoff_paste_prototext.prototext")
+
+---@class PasteReport
+---@field pasted_count integer
+---@field renames table<string, string>
+---@field warnings string[]
+
+local GuiPaste = {}
+
+local GUI_FIELD_ORDER = {
+  "script",
+  "fonts",
+  "textures",
+  "background_color",
+  "nodes",
+  "layers",
+  "material",
+  "layouts",
+  "adjust_reference",
+  "max_nodes",
+  "spine_scenes",
+  "particlefxs",
+  "resources",
+  "materials",
+  "max_dynamic_textures",
+}
+
+local NODE_FIELD_ORDER = { "id", "parent" }
+
+local NAMED_RESOURCE_KEYS = {
+  { key = "fonts", label = "Font" },
+  { key = "textures", label = "Texture" },
+  { key = "layers", label = "Layer" },
+  { key = "materials", label = "Material" },
+  { key = "particlefxs", label = "Particle FX" },
+  { key = "spine_scenes", label = "Spine scene" },
+  { key = "resources", label = "Resource" },
+}
+
+local NODE_REFERENCES = {
+  { field = "layer", keys = { "layers" }, label = "layer" },
+  { field = "font", keys = { "fonts" }, label = "font" },
+  { field = "texture", keys = { "textures" }, label = "texture", strip_animation = true },
+  { field = "material", keys = { "materials" }, label = "material" },
+  { field = "particlefx", keys = { "particlefxs" }, label = "particle FX" },
+  { field = "spine_scene", keys = { "spine_scenes", "resources" }, label = "Spine scene" },
+}
+
+local DEFAULT_FILE_NAME = "gui_component"
+
+---@param list any[]
+---@param other_list any[]
+---@return any[]
+local function concatenate(list, other_list)
+  local result = {}
+  for _, item in ipairs(list) do
+    result[#result + 1] = item
+  end
+  for _, item in ipairs(other_list) do
+    result[#result + 1] = item
+  end
+  return result
+end
+
+---@param list any[]
+---@param transform fun(item: any): any
+---@return any[]
+local function map(list, transform)
+  local result = {}
+  for index, item in ipairs(list) do
+    result[index] = transform(item)
+  end
+  return result
+end
+
+---@param set table<string, boolean>
+---@return table<string, boolean>
+local function copy_set(set)
+  local copy = {}
+  for key in pairs(set) do
+    copy[key] = true
+  end
+  return copy
+end
+
+---@param value any
+---@return boolean
+local function is_non_empty_string(value)
+  return type(value) == "string" and value ~= ""
+end
+
+---@param node PrototextMessage
+---@return string?
+function GuiPaste.node_id(node)
+  local id = Prototext.scalar_value(node, "id")
+  return is_non_empty_string(id) and id or nil
+end
+
+---@param node PrototextMessage
+---@return string?
+function GuiPaste.node_parent(node)
+  local parent = Prototext.scalar_value(node, "parent")
+  return is_non_empty_string(parent) and parent or nil
+end
+
+---@param id string
+---@return string?, string?
+local function split_template_id(id)
+  return id:match("^([^/]+)(/.*)$")
+end
+
+---@param nodes PrototextMessage[]
+---@return table<string, boolean>
+local function collect_node_ids(nodes)
+  local ids = {}
+  for _, node in ipairs(nodes) do
+    local id = GuiPaste.node_id(node)
+    if id then
+      ids[id] = true
+    end
+  end
+  return ids
+end
+
+---@param ids table<string, boolean>
+---@return table<string, boolean>
+local function collect_template_prefixes(ids)
+  local prefixes = {}
+  for id in pairs(ids) do
+    local template_id = split_template_id(id)
+    if template_id then
+      prefixes[template_id] = true
+    end
+  end
+  return prefixes
+end
+
+---@param id string
+---@param renames table<string, string>
+---@return string
+function GuiPaste.rename_id(id, renames)
+  if renames[id] then
+    return renames[id]
+  end
+  local template_id, child_path = split_template_id(id)
+  if template_id and renames[template_id] then
+    return renames[template_id] .. child_path
+  end
+  return id
+end
+
+---@param base_id string
+---@param is_taken fun(candidate: string): boolean
+---@return string
+local function resolve_unique_id(base_id, is_taken)
+  local suffix = 1
+  while true do
+    local candidate = base_id .. "_" .. suffix
+    if not is_taken(candidate) then
+      return candidate
+    end
+    suffix = suffix + 1
+  end
+end
+
+---@param incoming_nodes PrototextMessage[]
+---@param destination_ids table<string, boolean>
+---@return table<string, string>
+function GuiPaste.build_id_renames(incoming_nodes, destination_ids)
+  local incoming_ids = collect_node_ids(incoming_nodes)
+  local taken_ids = copy_set(destination_ids)
+  for id in pairs(incoming_ids) do
+    taken_ids[id] = true
+  end
+  local taken_prefixes = collect_template_prefixes(taken_ids)
+
+  local function is_taken(candidate)
+    return taken_ids[candidate] or taken_prefixes[candidate] or false
+  end
+
+  local renames = {}
+  for _, node in ipairs(incoming_nodes) do
+    local id = GuiPaste.node_id(node)
+    local collides = id and destination_ids[id] and not split_template_id(id)
+    if collides and not renames[id] then
+      local new_id = resolve_unique_id(id, is_taken)
+      taken_ids[new_id] = true
+      renames[id] = new_id
+    end
+  end
+  return renames
+end
+
+---@class RelocationContext
+---@field renames table<string, string>
+---@field incoming_ids table<string, boolean>
+---@field parent_id string?
+
+---@param node PrototextMessage
+---@param context RelocationContext
+---@param is_layout_override boolean
+---@return PrototextMessage
+local function relocate_node(node, context, is_layout_override)
+  local result = node
+
+  local id = GuiPaste.node_id(node)
+  if id then
+    local new_id = GuiPaste.rename_id(id, context.renames)
+    if new_id ~= id then
+      result = Prototext.with_value(result, "id", Prototext.string_scalar(new_id), NODE_FIELD_ORDER)
+    end
+  end
+
+  local parent = GuiPaste.node_parent(node)
+  if parent and context.incoming_ids[parent] then
+    local new_parent = GuiPaste.rename_id(parent, context.renames)
+    if new_parent ~= parent then
+      result = Prototext.with_value(result, "parent", Prototext.string_scalar(new_parent), NODE_FIELD_ORDER)
+    end
+  elseif is_layout_override and not Prototext.has_key(node, "parent") then
+    return result
+  elseif context.parent_id then
+    result = Prototext.with_value(result, "parent", Prototext.string_scalar(context.parent_id), NODE_FIELD_ORDER)
+  else
+    result = Prototext.without_key(result, "parent")
+  end
+
+  return result
+end
+
+---@param items PrototextMessage[]
+---@return table<string, PrototextMessage>
+local function index_by_name(items)
+  local by_name = {}
+  for _, item in ipairs(items) do
+    local name = Prototext.scalar_value(item, "name")
+    if is_non_empty_string(name) and not by_name[name] then
+      by_name[name] = item
+    end
+  end
+  return by_name
+end
+
+---@param destination_items PrototextMessage[]
+---@param incoming_items PrototextMessage[]
+---@param label string
+---@return PrototextMessage[], string[]
+local function merge_named_items(destination_items, incoming_items, label)
+  local known = index_by_name(destination_items)
+  local added = {}
+  local warnings = {}
+
+  for _, item in ipairs(incoming_items) do
+    local name = Prototext.scalar_value(item, "name")
+    if is_non_empty_string(name) then
+      local existing = known[name]
+      if not existing then
+        known[name] = item
+        added[#added + 1] = item
+      elseif not Prototext.equal(existing, item) then
+        warnings[#warnings + 1] = label .. " '" .. name .. "' already exists with a different definition; the existing one is kept."
+      end
+    end
+  end
+
+  return concatenate(destination_items, added), warnings
+end
+
+---@param layout PrototextMessage
+---@param context RelocationContext
+---@return PrototextMessage[]
+local function relocate_layout_nodes(layout, context)
+  return map(Prototext.messages(layout, "nodes"), function(node)
+    return relocate_node(node, context, true)
+  end)
+end
+
+---@param destination_layouts PrototextMessage[]
+---@param incoming_layouts PrototextMessage[]
+---@param context RelocationContext
+---@return PrototextMessage[], string[]
+local function merge_layouts(destination_layouts, incoming_layouts, context)
+  local incoming_by_name = index_by_name(incoming_layouts)
+  local destination_names = index_by_name(destination_layouts)
+  local warnings = {}
+
+  local merged = map(destination_layouts, function(layout)
+    local name = Prototext.scalar_value(layout, "name")
+    local incoming_layout = is_non_empty_string(name) and incoming_by_name[name]
+    if not incoming_layout then
+      return layout
+    end
+    local nodes = concatenate(Prototext.messages(layout, "nodes"), relocate_layout_nodes(incoming_layout, context))
+    return Prototext.with_values(layout, "nodes", nodes)
+  end)
+
+  for _, layout in ipairs(incoming_layouts) do
+    local name = Prototext.scalar_value(layout, "name")
+    if is_non_empty_string(name) and not destination_names[name] then
+      merged[#merged + 1] = Prototext.with_values(layout, "nodes", relocate_layout_nodes(layout, context))
+      warnings[#warnings + 1] = "Layout '" .. name .. "' was added to the file."
+    end
+  end
+
+  return merged, warnings
+end
+
+---@param nodes PrototextMessage[]
+---@return string[]
+function GuiPaste.find_hierarchy_problems(nodes)
+  local problems = {}
+  local parent_by_id = {}
+
+  for _, node in ipairs(nodes) do
+    local id = GuiPaste.node_id(node)
+    if id then
+      if parent_by_id[id] ~= nil then
+        problems[#problems + 1] = "Duplicate node id '" .. id .. "'."
+      end
+      parent_by_id[id] = GuiPaste.node_parent(node) or false
+    end
+  end
+
+  for _, node in ipairs(nodes) do
+    local id = GuiPaste.node_id(node)
+    local parent = GuiPaste.node_parent(node)
+    if id and parent and parent_by_id[parent] == nil then
+      problems[#problems + 1] = "Node '" .. id .. "' has a missing parent '" .. parent .. "'."
+    end
+  end
+
+  for start_id in pairs(parent_by_id) do
+    local visited = {}
+    local current_id = start_id
+    while current_id do
+      if visited[current_id] then
+        problems[#problems + 1] = "Node '" .. start_id .. "' is part of a parent cycle."
+        break
+      end
+      visited[current_id] = true
+      current_id = parent_by_id[current_id] or nil
+    end
+  end
+
+  table.sort(problems)
+  return problems
+end
+
+---@param scene PrototextMessage
+---@param keys string[]
+---@return table<string, boolean>
+local function collect_resource_names(scene, keys)
+  local names = {}
+  for _, key in ipairs(keys) do
+    for name in pairs(index_by_name(Prototext.messages(scene, key))) do
+      names[name] = true
+    end
+  end
+  return names
+end
+
+---@param scene PrototextMessage
+---@param pasted_nodes PrototextMessage[]
+---@return string[]
+local function find_missing_references(scene, pasted_nodes)
+  local warnings = {}
+  local reported = {}
+
+  for _, reference in ipairs(NODE_REFERENCES) do
+    local available = collect_resource_names(scene, reference.keys)
+    for _, node in ipairs(pasted_nodes) do
+      local value = Prototext.scalar_value(node, reference.field)
+      if is_non_empty_string(value) then
+        local name = reference.strip_animation and value:match("^([^/]+)") or value
+        local report_key = reference.field .. ":" .. name
+        if not available[name] and not reported[report_key] then
+          reported[report_key] = true
+          warnings[#warnings + 1] = "The " .. reference.label .. " '" .. name .. "' used by pasted nodes is not defined in the file."
+        end
+      end
+    end
+  end
+
+  return warnings
+end
+
+---@param problems string[]
+---@param baseline string[]
+---@return string[]
+local function new_problems(problems, baseline)
+  local known = {}
+  for _, problem in ipairs(baseline) do
+    known[problem] = (known[problem] or 0) + 1
+  end
+  local result = {}
+  for _, problem in ipairs(problems) do
+    if (known[problem] or 0) > 0 then
+      known[problem] = known[problem] - 1
+    else
+      result[#result + 1] = problem
+    end
+  end
+  return result
+end
+
+---@param scene PrototextMessage
+---@param fragment PrototextMessage
+---@param parent_id string?
+---@return PrototextMessage?, PasteReport|string
+function GuiPaste.paste(scene, fragment, parent_id)
+  local incoming_nodes = Prototext.messages(fragment, "nodes")
+  if #incoming_nodes == 0 then
+    return nil, "The clipboard does not contain any GUI nodes."
+  end
+
+  local destination_nodes = Prototext.messages(scene, "nodes")
+  local destination_ids = collect_node_ids(destination_nodes)
+  if parent_id and not destination_ids[parent_id] then
+    return nil, "The selected node '" .. parent_id .. "' is not in the target GUI file. "
+        .. "Run Edit > Defold Handoff with this GUI file open to select it as the target."
+  end
+
+  local context = {
+    renames = GuiPaste.build_id_renames(incoming_nodes, destination_ids),
+    incoming_ids = collect_node_ids(incoming_nodes),
+    parent_id = parent_id,
+  }
+  local pasted_nodes = map(incoming_nodes, function(node)
+    return relocate_node(node, context, false)
+  end)
+
+  local warnings = {}
+  local result = Prototext.with_values(scene, "nodes", concatenate(destination_nodes, pasted_nodes), GUI_FIELD_ORDER)
+
+  for _, resource in ipairs(NAMED_RESOURCE_KEYS) do
+    local incoming_items = Prototext.messages(fragment, resource.key)
+    if #incoming_items > 0 then
+      local merged, merge_warnings = merge_named_items(Prototext.messages(result, resource.key), incoming_items, resource.label)
+      result = Prototext.with_values(result, resource.key, merged, GUI_FIELD_ORDER)
+      warnings = concatenate(warnings, merge_warnings)
+    end
+  end
+
+  local incoming_layouts = Prototext.messages(fragment, "layouts")
+  if #incoming_layouts > 0 then
+    local merged, layout_warnings = merge_layouts(Prototext.messages(result, "layouts"), incoming_layouts, context)
+    result = Prototext.with_values(result, "layouts", merged, GUI_FIELD_ORDER)
+    warnings = concatenate(warnings, layout_warnings)
+  end
+
+  local introduced_problems = new_problems(
+    GuiPaste.find_hierarchy_problems(Prototext.messages(result, "nodes")),
+    GuiPaste.find_hierarchy_problems(destination_nodes))
+  if #introduced_problems > 0 then
+    return nil, "Pasting would break the node hierarchy:\n" .. table.concat(introduced_problems, "\n")
+  end
+
+  warnings = concatenate(warnings, find_missing_references(result, pasted_nodes))
+
+  return result, {
+    pasted_count = #pasted_nodes,
+    renames = context.renames,
+    warnings = warnings,
+  }
+end
+
+---@param fragment PrototextMessage
+---@return string
+function GuiPaste.suggest_file_name(fragment)
+  for _, node in ipairs(Prototext.messages(fragment, "nodes")) do
+    local id = GuiPaste.node_id(node)
+    if id and not GuiPaste.node_parent(node) then
+      local safe_name = id:gsub("[^%w_%-%.]", "_"):gsub("^%.+", "")
+      if safe_name ~= "" then
+        return safe_name
+      end
+    end
+  end
+  return DEFAULT_FILE_NAME
+end
+
+---@param base_name string
+---@param exists fun(file_name: string): boolean
+---@return string
+function GuiPaste.unique_file_name(base_name, exists)
+  local file_name = base_name .. ".gui"
+  local suffix = 1
+  while exists(file_name) do
+    file_name = base_name .. "_" .. suffix .. ".gui"
+    suffix = suffix + 1
+  end
+  return file_name
+end
+
+return GuiPaste
