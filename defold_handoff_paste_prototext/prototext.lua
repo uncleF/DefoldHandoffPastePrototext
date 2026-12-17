@@ -312,6 +312,13 @@ function Prototext.message(entries)
   return { kind = "message", entries = entries or {} }
 end
 
+--- Creates a number scalar; it has no source text, so it is serialized with `tostring`.
+---@param value number
+---@return PrototextScalar
+function Prototext.number_scalar(value)
+  return { kind = "scalar", type = "number", value = value }
+end
+
 --- Creates a string scalar; it has no source text, so it is serialized escaped.
 ---@param value string
 ---@return PrototextScalar

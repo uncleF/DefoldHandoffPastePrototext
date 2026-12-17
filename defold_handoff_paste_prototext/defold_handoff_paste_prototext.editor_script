@@ -10,6 +10,9 @@ local DIALOG_TITLE = "Defold Handoff"
 --- Stripped from the start of clipboard text.
 local UTF8_BYTE_ORDER_MARK = "\239\187\191"
 
+--- Shown when the Outline paste runs without a target .gui file.
+local NO_TARGET_MESSAGE = "No target .gui file. Right-click the root of the .gui file in the Outline, or use Edit > Defold Handoff, then paste again."
+
 --- `editor.execute` options that return the output.
 local CAPTURE_OPTIONS = { out = "capture", reload_resources = false }
 
@@ -232,12 +235,25 @@ end
 
 --- Pastes the clipboard fragment under the selected node of the opened .gui file; writes only a verified result.
 ---@param options EditorCommandOptions
-local function paste_into_opened_file(options)
+---@param at_original_position boolean Move the pasted roots to where they were in Figma.
+local function paste_into_opened_file(options, at_original_position)
   resolve_opened_gui_file(options)
+  if not M.opened_gui_file then
+    show_message(NO_TARGET_MESSAGE)
+    return
+  end
   local clipboard_text, fragment_or_error = read_clipboard_fragment()
   if not clipboard_text then
     show_message(fragment_or_error)
     return
+  end
+
+  local parent_id = selected_node_id(options.selection)
+  local fragment = fragment_or_error
+  local placement_note = nil
+  if at_original_position then
+    local original_offset = GuiPaste.read_original_offset(clipboard_text)
+    fragment, placement_note = GuiPaste.place_at_original_position(fragment_or_error, original_offset, parent_id)
   end
 
   editor.save()
@@ -254,7 +270,7 @@ local function paste_into_opened_file(options)
     return
   end
 
-  local updated_scene, report_or_error = GuiPaste.paste(scene, fragment_or_error, selected_node_id(options.selection))
+  local updated_scene, report_or_error = GuiPaste.paste(scene, fragment, parent_id)
   if not updated_scene then
     show_message(report_or_error .. "\nThe file was not changed.")
     return
@@ -279,9 +295,24 @@ local function paste_into_opened_file(options)
   for _, warning in ipairs(report_or_error.warnings) do
     notes[#notes + 1] = warning
   end
+  if placement_note then
+    notes[#notes + 1] = placement_note
+  end
   if #notes > 0 then
     show_message("Pasted " .. report_or_error.pasted_count .. " nodes.\n\n" .. table.concat(notes, "\n"))
   end
+end
+
+--- Handles the Outline paste: pasted roots keep the clipboard positions.
+---@param options EditorCommandOptions
+local function on_paste(options)
+  paste_into_opened_file(options, false)
+end
+
+--- Handles the Outline paste at the original position: pasted roots go where they were in Figma.
+---@param options EditorCommandOptions
+local function on_paste_at_original_position(options)
+  paste_into_opened_file(options, true)
 end
 
 --- Returns the editor commands.
@@ -306,10 +337,20 @@ function M.get_commands()
         selection = { type = "outline", cardinality = "one" }
       },
       active = function(options)
-        resolve_opened_gui_file(options)
-        return M.opened_gui_file ~= nil
+        return true
       end,
-      run = paste_into_opened_file
+      run = on_paste
+    },
+    {
+      label = "Paste from Defold Handoff at Original Position",
+      locations = { "Outline" },
+      query = {
+        selection = { type = "outline", cardinality = "one" }
+      },
+      active = function(options)
+        return true
+      end,
+      run = on_paste_at_original_position
     },
     {
       label = "Defold Handoff",

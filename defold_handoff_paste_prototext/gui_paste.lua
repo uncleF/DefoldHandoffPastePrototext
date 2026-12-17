@@ -15,6 +15,11 @@ local Prototext = require("defold_handoff_paste_prototext.prototext")
 ---@field incoming_ids table<string, boolean> Ids of all fragment nodes.
 ---@field parent_id string? Selected node; nil pastes at the scene root.
 
+--- Shift from a copied node's pasted position to its original position in its Figma parent.
+---@class PlanarOffset
+---@field x number
+---@field y number
+
 local GuiPaste = {}
 
 --- Top-level field order of Defold .gui files.
@@ -38,6 +43,19 @@ local GUI_FIELD_ORDER = {
 
 --- Leading field order of a GUI node.
 local NODE_FIELD_ORDER = { "id", "parent" }
+
+--- Field order of a vector.
+local VECTOR_FIELD_ORDER = { "x", "y", "z", "w" }
+
+--- Key of the clipboard comment, written by Handoff's Copy GUI, that holds the original offset.
+local ORIGINAL_OFFSET_KEY = "defold_handoff_original_offset"
+
+--- Note shown when the clipboard has no original offset.
+local NO_ORIGINAL_OFFSET_NOTE = "The clipboard has no original position (the layer was at the root of its Figma frame, "
+    .. "or it was copied with an older Defold Handoff), so it was pasted at 0, 0."
+
+--- Note shown when pasting at the scene root, where the original position does not apply.
+local SCENE_ROOT_NOTE = "The original position is relative to the parent node, so at the scene root it was pasted at 0, 0."
 
 --- Scene resources merged by name, with labels for warnings.
 local NAMED_RESOURCE_KEYS = {
@@ -255,6 +273,39 @@ local function relocate_node(node, context, is_layout_override)
   return result
 end
 
+--- Checks whether a node is a fragment root: no parent, or a parent outside the fragment.
+---@param node PrototextMessage
+---@param incoming_ids table<string, boolean>
+---@return boolean
+local function is_fragment_root(node, incoming_ids)
+  local parent = GuiPaste.node_parent(node)
+  return parent == nil or not incoming_ids[parent]
+end
+
+--- Returns a vector with one component moved by an amount; a missing component counts as 0.
+---@param vector PrototextMessage
+---@param key string
+---@param amount number
+---@return PrototextMessage
+local function shift_vector_component(vector, key, amount)
+  local current = Prototext.scalar_value(vector, key)
+  local base = type(current) == "number" and current or 0
+  local shifted = Prototext.number_scalar(base + amount)
+  return Prototext.with_value(vector, key, shifted, VECTOR_FIELD_ORDER)
+end
+
+--- Returns a node with its position moved by an offset.
+---@param node PrototextMessage
+---@param offset PlanarOffset
+---@return PrototextMessage
+local function shift_node_position(node, offset)
+  local positions = Prototext.messages(node, "position")
+  local position = positions[1] or Prototext.message()
+  local shifted_x = shift_vector_component(position, "x", offset.x)
+  local shifted_position = shift_vector_component(shifted_x, "y", offset.y)
+  return Prototext.with_value(node, "position", shifted_position, NODE_FIELD_ORDER)
+end
+
 --- Indexes items by `name`; the first occurrence wins.
 ---@param items PrototextMessage[]
 ---@return table<string, PrototextMessage>
@@ -438,6 +489,62 @@ local function new_problems(problems, baseline)
     end
   end
   return result
+end
+
+--- Reads the original offset from the clipboard comment written by Handoff's Copy GUI.
+---@param text string
+---@return PlanarOffset?
+function GuiPaste.read_original_offset(text)
+  local x_text, y_text = text:match("#%s*" .. ORIGINAL_OFFSET_KEY .. ":%s*(%S+)%s+(%S+)")
+  local x = x_text and tonumber(x_text)
+  local y = y_text and tonumber(y_text)
+  local offset = nil
+  if x and y then
+    offset = { x = x, y = y }
+  end
+  return offset
+end
+
+--- Moves the fragment's root nodes by an offset.
+---@param fragment PrototextMessage
+---@param offset PlanarOffset
+---@return PrototextMessage
+function GuiPaste.shift_fragment_roots(fragment, offset)
+  local nodes = Prototext.messages(fragment, "nodes")
+  local incoming_ids = collect_node_ids(nodes)
+
+  --- Moves a node if it is a fragment root.
+  ---@param node PrototextMessage
+  ---@return PrototextMessage
+  local function shift_if_root(node)
+    local result = node
+    if is_fragment_root(node, incoming_ids) then
+      result = shift_node_position(node, offset)
+    end
+    return result
+  end
+
+  local shifted_nodes = map(nodes, shift_if_root)
+  return Prototext.with_values(fragment, "nodes", shifted_nodes, GUI_FIELD_ORDER)
+end
+
+--- Moves the fragment's roots to their original position under a parent; explains when it cannot.
+---@param fragment PrototextMessage
+---@param offset PlanarOffset?
+---@param parent_id string?
+---@return PrototextMessage fragment
+---@return string? note
+function GuiPaste.place_at_original_position(fragment, offset, parent_id)
+  local placed_fragment = fragment
+  local note = nil
+  if not offset then
+    note = NO_ORIGINAL_OFFSET_NOTE
+  elseif not parent_id then
+    note = SCENE_ROOT_NOTE
+  else
+    placed_fragment = GuiPaste.shift_fragment_roots(fragment, offset)
+  end
+  return placed_fragment, note
 end
 
 --- Pastes a fragment's nodes and resources under a node, or at the scene root when nil.
