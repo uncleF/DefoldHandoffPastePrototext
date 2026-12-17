@@ -1,12 +1,23 @@
+-- GUI paste: merges a clipboard GUI fragment into a GUI scene.
+-- Pure: takes Prototext messages and returns new ones.
+
 local Prototext = require("defold_handoff_paste_prototext.prototext")
 
+--- Result of a successful paste.
 ---@class PasteReport
----@field pasted_count integer
----@field renames table<string, string>
----@field warnings string[]
+---@field pasted_count integer Number of pasted nodes.
+---@field renames table<string, string> New id of each colliding id.
+---@field warnings string[] Non-fatal issues to show to the user.
+
+--- Inputs for renaming and re-parenting pasted nodes.
+---@class RelocationContext
+---@field renames table<string, string> New id of each colliding id.
+---@field incoming_ids table<string, boolean> Ids of all fragment nodes.
+---@field parent_id string? Selected node; nil pastes at the scene root.
 
 local GuiPaste = {}
 
+--- Top-level field order of Defold .gui files.
 local GUI_FIELD_ORDER = {
   "script",
   "fonts",
@@ -25,8 +36,10 @@ local GUI_FIELD_ORDER = {
   "max_dynamic_textures",
 }
 
+--- Leading field order of a GUI node.
 local NODE_FIELD_ORDER = { "id", "parent" }
 
+--- Scene resources merged by name, with labels for warnings.
 local NAMED_RESOURCE_KEYS = {
   { key = "fonts", label = "Font" },
   { key = "textures", label = "Texture" },
@@ -37,6 +50,7 @@ local NAMED_RESOURCE_KEYS = {
   { key = "resources", label = "Resource" },
 }
 
+--- Node fields that reference named resources, checked after the paste.
 local NODE_REFERENCES = {
   { field = "layer", keys = { "layers" }, label = "layer" },
   { field = "font", keys = { "fonts" }, label = "font" },
@@ -46,8 +60,10 @@ local NODE_REFERENCES = {
   { field = "spine_scene", keys = { "spine_scenes", "resources" }, label = "Spine scene" },
 }
 
+--- New file name when no root node id is usable.
 local DEFAULT_FILE_NAME = "gui_component"
 
+--- Returns a new list with the items of both lists.
 ---@param list any[]
 ---@param other_list any[]
 ---@return any[]
@@ -62,6 +78,7 @@ local function concatenate(list, other_list)
   return result
 end
 
+--- Returns a new list of transformed items.
 ---@param list any[]
 ---@param transform fun(item: any): any
 ---@return any[]
@@ -73,6 +90,7 @@ local function map(list, transform)
   return result
 end
 
+--- Returns a shallow copy of a set.
 ---@param set table<string, boolean>
 ---@return table<string, boolean>
 local function copy_set(set)
@@ -83,12 +101,14 @@ local function copy_set(set)
   return copy
 end
 
+--- Checks whether a value is a non-empty string.
 ---@param value any
 ---@return boolean
 local function is_non_empty_string(value)
   return type(value) == "string" and value ~= ""
 end
 
+--- Returns a node's id, or nil when absent or empty.
 ---@param node PrototextMessage
 ---@return string?
 function GuiPaste.node_id(node)
@@ -96,6 +116,7 @@ function GuiPaste.node_id(node)
   return is_non_empty_string(id) and id or nil
 end
 
+--- Returns a node's parent id, or nil when absent or empty.
 ---@param node PrototextMessage
 ---@return string?
 function GuiPaste.node_parent(node)
@@ -103,12 +124,15 @@ function GuiPaste.node_parent(node)
   return is_non_empty_string(parent) and parent or nil
 end
 
+--- Splits a template child id such as `card/icon` into `card` and `/icon`.
 ---@param id string
----@return string?, string?
+---@return string? template_id
+---@return string? child_path
 local function split_template_id(id)
   return id:match("^([^/]+)(/.*)$")
 end
 
+--- Returns the set of node ids.
 ---@param nodes PrototextMessage[]
 ---@return table<string, boolean>
 local function collect_node_ids(nodes)
@@ -122,6 +146,7 @@ local function collect_node_ids(nodes)
   return ids
 end
 
+--- Returns the set of template ids that prefix template child ids.
 ---@param ids table<string, boolean>
 ---@return table<string, boolean>
 local function collect_template_prefixes(ids)
@@ -135,6 +160,7 @@ local function collect_template_prefixes(ids)
   return prefixes
 end
 
+--- Applies renames to an id, including the template part of a template child id.
 ---@param id string
 ---@param renames table<string, string>
 ---@return string
@@ -149,6 +175,7 @@ function GuiPaste.rename_id(id, renames)
   return id
 end
 
+--- Returns the first free `<base_id>_N`.
 ---@param base_id string
 ---@param is_taken fun(candidate: string): boolean
 ---@return string
@@ -163,6 +190,7 @@ local function resolve_unique_id(base_id, is_taken)
   end
 end
 
+--- Assigns new ids to incoming nodes whose ids exist in the destination; template children follow their template.
 ---@param incoming_nodes PrototextMessage[]
 ---@param destination_ids table<string, boolean>
 ---@return table<string, string>
@@ -174,6 +202,9 @@ function GuiPaste.build_id_renames(incoming_nodes, destination_ids)
   end
   local taken_prefixes = collect_template_prefixes(taken_ids)
 
+  --- Checks whether an id is in use or is a template prefix.
+  ---@param candidate string
+  ---@return boolean
   local function is_taken(candidate)
     return taken_ids[candidate] or taken_prefixes[candidate] or false
   end
@@ -191,11 +222,7 @@ function GuiPaste.build_id_renames(incoming_nodes, destination_ids)
   return renames
 end
 
----@class RelocationContext
----@field renames table<string, string>
----@field incoming_ids table<string, boolean>
----@field parent_id string?
-
+--- Applies renames and parents fragment roots to the selected node.
 ---@param node PrototextMessage
 ---@param context RelocationContext
 ---@param is_layout_override boolean
@@ -228,6 +255,7 @@ local function relocate_node(node, context, is_layout_override)
   return result
 end
 
+--- Indexes items by `name`; the first occurrence wins.
 ---@param items PrototextMessage[]
 ---@return table<string, PrototextMessage>
 local function index_by_name(items)
@@ -241,10 +269,12 @@ local function index_by_name(items)
   return by_name
 end
 
+--- Appends incoming items with new names; a conflicting definition keeps the existing one and warns.
 ---@param destination_items PrototextMessage[]
 ---@param incoming_items PrototextMessage[]
 ---@param label string
----@return PrototextMessage[], string[]
+---@return PrototextMessage[] items
+---@return string[] warnings
 local function merge_named_items(destination_items, incoming_items, label)
   local known = index_by_name(destination_items)
   local added = {}
@@ -266,6 +296,7 @@ local function merge_named_items(destination_items, incoming_items, label)
   return concatenate(destination_items, added), warnings
 end
 
+--- Relocates a layout's override nodes.
 ---@param layout PrototextMessage
 ---@param context RelocationContext
 ---@return PrototextMessage[]
@@ -275,10 +306,12 @@ local function relocate_layout_nodes(layout, context)
   end)
 end
 
+--- Adds incoming overrides to layouts of the same name; new layouts are added with a warning.
 ---@param destination_layouts PrototextMessage[]
 ---@param incoming_layouts PrototextMessage[]
 ---@param context RelocationContext
----@return PrototextMessage[], string[]
+---@return PrototextMessage[] layouts
+---@return string[] warnings
 local function merge_layouts(destination_layouts, incoming_layouts, context)
   local incoming_by_name = index_by_name(incoming_layouts)
   local destination_names = index_by_name(destination_layouts)
@@ -305,6 +338,7 @@ local function merge_layouts(destination_layouts, incoming_layouts, context)
   return merged, warnings
 end
 
+--- Lists duplicate ids, missing parents and parent cycles, sorted.
 ---@param nodes PrototextMessage[]
 ---@return string[]
 function GuiPaste.find_hierarchy_problems(nodes)
@@ -346,6 +380,7 @@ function GuiPaste.find_hierarchy_problems(nodes)
   return problems
 end
 
+--- Returns the names of the scene resources under the given fields.
 ---@param scene PrototextMessage
 ---@param keys string[]
 ---@return table<string, boolean>
@@ -359,6 +394,7 @@ local function collect_resource_names(scene, keys)
   return names
 end
 
+--- Warns once per resource that pasted nodes use but the scene does not define.
 ---@param scene PrototextMessage
 ---@param pasted_nodes PrototextMessage[]
 ---@return string[]
@@ -384,6 +420,7 @@ local function find_missing_references(scene, pasted_nodes)
   return warnings
 end
 
+--- Returns the problems not in the baseline, counting repeats.
 ---@param problems string[]
 ---@param baseline string[]
 ---@return string[]
@@ -403,10 +440,12 @@ local function new_problems(problems, baseline)
   return result
 end
 
+--- Pastes a fragment's nodes and resources under a node, or at the scene root when nil.
 ---@param scene PrototextMessage
 ---@param fragment PrototextMessage
 ---@param parent_id string?
----@return PrototextMessage?, PasteReport|string
+---@return PrototextMessage? scene
+---@return PasteReport|string report_or_error
 function GuiPaste.paste(scene, fragment, parent_id)
   local incoming_nodes = Prototext.messages(fragment, "nodes")
   if #incoming_nodes == 0 then
@@ -464,6 +503,7 @@ function GuiPaste.paste(scene, fragment, parent_id)
   }
 end
 
+--- Derives a safe file name from the first root node id.
 ---@param fragment PrototextMessage
 ---@return string
 function GuiPaste.suggest_file_name(fragment)
@@ -479,6 +519,7 @@ function GuiPaste.suggest_file_name(fragment)
   return DEFAULT_FILE_NAME
 end
 
+--- Returns `<base_name>.gui`, or the first free `<base_name>_N.gui`.
 ---@param base_name string
 ---@param exists fun(file_name: string): boolean
 ---@return string

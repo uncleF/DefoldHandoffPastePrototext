@@ -1,11 +1,18 @@
+-- Unit tests for prototext.lua and gui_paste.lua.
+-- Run `lua tests/run_tests.lua` from the project root.
+
 package.path = "./?.lua;" .. package.path
 
 local Prototext = require("defold_handoff_paste_prototext.prototext")
 local GuiPaste = require("defold_handoff_paste_prototext.gui_paste")
 
+--- Failed and total test counts.
 local failures = 0
 local test_count = 0
 
+--- Runs a test body and records a failure instead of stopping.
+---@param name string
+---@param body fun()
 local function test(name, body)
   test_count = test_count + 1
   local succeeded, test_error = pcall(body)
@@ -15,30 +22,49 @@ local function test(name, body)
   end
 end
 
+--- Fails when two values differ, showing both.
+---@param actual any
+---@param expected any
+---@param message string?
 local function assert_equal(actual, expected, message)
   if actual ~= expected then
     error((message or "values differ") .. "\n--- expected:\n" .. tostring(expected) .. "\n--- actual:\n" .. tostring(actual), 2)
   end
 end
 
+--- Fails when text does not contain a plain fragment.
+---@param text any
+---@param fragment string
 local function assert_contains(text, fragment)
   if not tostring(text):find(fragment, 1, true) then
     error("expected to contain: " .. fragment .. "\nin:\n" .. tostring(text), 2)
   end
 end
 
+--- Parses text, failing the test on error.
+---@param text string
+---@return PrototextMessage
 local function parse(text)
   local message, parse_error = Prototext.parse(text)
   assert(message, parse_error)
   return message
 end
 
+--- Pastes clipboard text into file text, failing the test on error.
+---@param file_text string
+---@param clipboard_text string
+---@param parent_id string?
+---@return string result_text
+---@return PasteReport report
 local function paste(file_text, clipboard_text, parent_id)
   local scene, report = GuiPaste.paste(parse(file_text), parse(clipboard_text), parent_id)
   assert(scene, report)
   return Prototext.serialize(scene), report
 end
 
+--- Maps node ids to parent ids, with `<root>` for root nodes.
+---@param text string
+---@return table<string, string>
 local function node_parent_by_id(text)
   local parents = {}
   for _, node in ipairs(Prototext.messages(parse(text), "nodes")) do
@@ -86,6 +112,19 @@ test("malformed text reports an error with a line number", function()
     assert_contains(parse_error, case[2])
     assert_contains(parse_error, "line ")
   end
+end)
+
+test("raw line breaks in strings are read as newlines and serialized escaped", function()
+  local message = parse('text: "Complete 7 orders to win\nyour share!"\nother: "a\r\nb"\n')
+  assert_equal(Prototext.scalar_value(message, "text"), "Complete 7 orders to win\nyour share!")
+  assert_equal(Prototext.scalar_value(message, "other"), "a\nb")
+  assert_equal(Prototext.serialize(message), 'text: "Complete 7 orders to win\\nyour share!"\nother: "a\\nb"\n')
+end)
+
+test("apostrophes in text survive parsing and serialization", function()
+  local message = parse('text: "Don\'t stop"\nbroken: "it\'s a\nline"\n')
+  assert_equal(Prototext.scalar_value(message, "text"), "Don't stop")
+  assert_equal(Prototext.serialize(message), 'text: "Don\'t stop"\nbroken: "it\\\'s a\\nline"\n')
 end)
 
 test("updates are pure", function()

@@ -1,17 +1,33 @@
+-- Defold Handoff editor commands: paste a clipboard GUI fragment into the opened .gui file or as a new file.
+-- Imperative shell: clipboard, files and dialogs; merging is in gui_paste.lua.
+
 local Prototext = require("defold_handoff_paste_prototext.prototext")
 local GuiPaste = require("defold_handoff_paste_prototext.gui_paste")
 
+--- Dialog title and console message prefix.
 local DIALOG_TITLE = "Defold Handoff"
+
+--- Stripped from the start of clipboard text.
 local UTF8_BYTE_ORDER_MARK = "\239\187\191"
+
+--- `editor.execute` options that return the output.
 local CAPTURE_OPTIONS = { out = "capture", reload_resources = false }
+
+--- PowerShell command that prints the clipboard as UTF-8.
 local WINDOWS_CLIPBOARD_COMMAND = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw"
 
+--- Options the editor passes to command callbacks.
+---@class EditorCommandOptions
+---@field selection any Selected resource or outline node.
+
+--- Editor script module.
 ---@class defold_handoff_paste_prototext
----@field opened_gui_file string?
+---@field opened_gui_file string? Paste target, set by Edit > Defold Handoff.
 local M = {
   opened_gui_file = nil
 }
 
+--- Prints a message and shows it in a dialog when `editor.ui` is available.
 ---@param text string
 local function show_message(text)
   print(DIALOG_TITLE .. ": " .. text)
@@ -27,8 +43,9 @@ local function show_message(text)
   end)
 end
 
----@param path string
----@param extension string
+--- Checks a path's extension, case-insensitively.
+---@param path string?
+---@param extension string?
 ---@return boolean
 local function has_extension(path, extension)
   if path and extension then
@@ -40,12 +57,14 @@ local function has_extension(path, extension)
   return false
 end
 
+--- Returns the file attributes of a project resource.
 ---@param resource_path string
 ---@return table
 local function file_attributes(resource_path)
   return editor.external_file_attributes("." .. resource_path)
 end
 
+--- Joins a directory and a file name with a single `/`.
 ---@param directory string
 ---@param file_name string
 ---@return string
@@ -56,6 +75,7 @@ local function join_resource_path(directory, file_name)
   return directory .. "/" .. file_name
 end
 
+--- Returns the resource if it is a directory, otherwise its containing directory.
 ---@param resource_path string
 ---@return string
 local function resolve_directory(resource_path)
@@ -66,8 +86,10 @@ local function resolve_directory(resource_path)
   return (parent_directory == nil or parent_directory == "") and "/" or parent_directory
 end
 
+--- Reads a whole file.
 ---@param path string
----@return string?, string?
+---@return string? content
+---@return string? error
 local function read_file(path)
   local file, open_error = io.open(path, "rb")
   if not file then
@@ -78,9 +100,11 @@ local function read_file(path)
   return content
 end
 
+--- Writes a whole file, replacing its content.
 ---@param path string
 ---@param content string
----@return boolean, string?
+---@return boolean written
+---@return string? error
 local function write_file(path, content)
   local file, open_error = io.open(path, "wb")
   if not file then
@@ -91,6 +115,7 @@ local function write_file(path, content)
   return true
 end
 
+--- Runs a command and returns its output, or nil if it fails.
 ---@param ... string
 ---@return string?
 local function try_capture(...)
@@ -104,7 +129,9 @@ local function try_capture(...)
   return nil
 end
 
----@return string?, string?
+--- Reads clipboard text with the platform's clipboard tool.
+---@return string? text
+---@return string? error
 local function read_clipboard()
   local platform = editor.platform or ""
   local text
@@ -128,7 +155,9 @@ local function read_clipboard()
   return text
 end
 
----@return string?, PrototextMessage|string
+--- Reads the clipboard and parses it as a GUI fragment with at least one node.
+---@return string? text
+---@return PrototextMessage|string fragment_or_error
 local function read_clipboard_fragment()
   local text, clipboard_error = read_clipboard()
   if not text then
@@ -144,6 +173,8 @@ local function read_clipboard_fragment()
   return text, fragment
 end
 
+--- Remembers the selected resource as the paste target if it is a .gui file; outline nodes without a path keep the target.
+---@param options EditorCommandOptions
 local function resolve_opened_gui_file(options)
   if (editor.can_get(options.selection, "path")) then
     local path = editor.get(options.selection, "path")
@@ -155,6 +186,7 @@ local function resolve_opened_gui_file(options)
   end
 end
 
+--- Returns the id of the selected outline node, if any.
 ---@param selection any
 ---@return string?
 local function selected_node_id(selection)
@@ -165,6 +197,7 @@ local function selected_node_id(selection)
   return (type(id) == "string" and id ~= "") and id or nil
 end
 
+--- Formats renames as sorted report lines.
 ---@param renames table<string, string>
 ---@return string[]
 local function describe_renames(renames)
@@ -176,6 +209,8 @@ local function describe_renames(renames)
   return lines
 end
 
+--- Writes the clipboard fragment to a new .gui file next to the selected resource.
+---@param options EditorCommandOptions
 local function paste_as_new_file(options)
   local clipboard_text, fragment_or_error = read_clipboard_fragment()
   if not clipboard_text then
@@ -195,7 +230,10 @@ local function paste_as_new_file(options)
   end
 end
 
+--- Pastes the clipboard fragment under the selected node of the opened .gui file; writes only a verified result.
+---@param options EditorCommandOptions
 local function paste_into_opened_file(options)
+  resolve_opened_gui_file(options)
   local clipboard_text, fragment_or_error = read_clipboard_fragment()
   if not clipboard_text then
     show_message(fragment_or_error)
@@ -246,6 +284,8 @@ local function paste_into_opened_file(options)
   end
 end
 
+--- Returns the editor commands.
+---@return table[]
 function M.get_commands()
   return {
     {
@@ -266,6 +306,7 @@ function M.get_commands()
         selection = { type = "outline", cardinality = "one" }
       },
       active = function(options)
+        resolve_opened_gui_file(options)
         return M.opened_gui_file ~= nil
       end,
       run = paste_into_opened_file

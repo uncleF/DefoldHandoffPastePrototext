@@ -1,27 +1,37 @@
+-- Protobuf text format: tokenizer, parser, serializer and pure message helpers.
+-- Parsed scalars keep their source text, so unchanged content round-trips.
+
 local Prototext = {}
 
+--- Scalar field value.
 ---@class PrototextScalar
 ---@field kind "scalar"
 ---@field type "string"|"number"|"bool"|"identifier"
 ---@field value string|number|boolean
 ---@field source string?
 
+--- Field of a message; a repeated field is several entries with the same key.
 ---@class PrototextEntry
 ---@field key string
 ---@field value PrototextScalar|PrototextMessage
 
+--- Message as an ordered list of entries.
 ---@class PrototextMessage
 ---@field kind "message"
 ---@field entries PrototextEntry[]
 
+--- Lexical token.
 ---@class PrototextToken
 ---@field kind "string"|"number"|"identifier"|"symbol"|"end"
 ---@field value any
 ---@field source string
 ---@field position integer
+---@field has_raw_line_break boolean?
 
+--- Indentation per nesting level in serialized output.
 local INDENTATION = "  "
 
+--- Characters decoded from single-character escapes.
 local SIMPLE_ESCAPES = {
   a = "\a",
   b = "\b",
@@ -36,6 +46,7 @@ local SIMPLE_ESCAPES = {
   ["?"] = "?",
 }
 
+--- Escape sequences written when serializing strings.
 local ESCAPED_CHARACTERS = {
   ["\a"] = "\\a",
   ["\b"] = "\\b",
@@ -49,12 +60,14 @@ local ESCAPED_CHARACTERS = {
   ['"'] = '\\"',
 }
 
+--- Float keywords, matched case-insensitively.
 local SPECIAL_FLOAT_VALUES = {
   inf = math.huge,
   infinity = math.huge,
   nan = 0 / 0,
 }
 
+--- Punctuation tokens.
 local SYMBOLS = {
   ["{"] = true,
   ["}"] = true,
@@ -67,11 +80,13 @@ local SYMBOLS = {
   [";"] = true,
 }
 
+--- Closing symbol for each message opening symbol.
 local CLOSING_SYMBOLS = {
   ["{"] = "}",
   ["<"] = ">",
 }
 
+--- Returns the 1-based line number of a position.
 ---@param text string
 ---@param position integer
 ---@return integer
@@ -83,6 +98,7 @@ local function line_number_at(text, position)
   return line_number
 end
 
+--- Prefixes an error message with the line number of a position.
 ---@param text string
 ---@param position integer
 ---@param message string
@@ -91,6 +107,7 @@ local function format_error(text, position, message)
   return "line " .. line_number_at(text, position) .. ": " .. message
 end
 
+--- Returns the next position that is not whitespace or a `#` comment.
 ---@param text string
 ---@param position integer
 ---@return integer
@@ -109,9 +126,11 @@ local function skip_whitespace_and_comments(text, position)
   return position
 end
 
+--- Decodes the escape sequence starting at a backslash.
 ---@param text string
 ---@param backslash_position integer
----@return string?, integer|string
+---@return string? decoded
+---@return integer|string next_position_or_error
 local function decode_escape(text, backslash_position)
   local escape_position = backslash_position + 1
   local escape_character = text:sub(escape_position, escape_position)
@@ -141,26 +160,47 @@ local function decode_escape(text, backslash_position)
   return nil, "unsupported escape \\" .. escape_character
 end
 
+--- Returns the length of the line break at a position: 2 for CRLF, 1 for LF or CR, 0 otherwise.
+---@param text string
+---@param position integer
+---@return integer
+local function line_break_length(text, position)
+  local character = text:sub(position, position)
+  if character == "\r" and text:sub(position + 1, position + 1) == "\n" then
+    return 2
+  elseif character == "\n" or character == "\r" then
+    return 1
+  end
+  return 0
+end
+
+--- Reads a single- or double-quoted string token; a raw line break inside it is read as `\n`.
 ---@param text string
 ---@param start_position integer
----@return PrototextToken?, integer|string
+---@return PrototextToken? token
+---@return integer|string next_position_or_error
 local function read_string_token(text, start_position)
   local quote = text:sub(start_position, start_position)
   local parts = {}
+  local has_raw_line_break = false
   local position = start_position + 1
 
   while position <= #text do
     local character = text:sub(position, position)
+    local break_length = line_break_length(text, position)
     if character == quote then
       local token = {
         kind = "string",
         value = table.concat(parts),
         source = text:sub(start_position, position),
         position = start_position,
+        has_raw_line_break = has_raw_line_break,
       }
       return token, position + 1
-    elseif character == "\n" then
-      break
+    elseif break_length > 0 then
+      parts[#parts + 1] = "\n"
+      has_raw_line_break = true
+      position = position + break_length
     elseif character == "\\" then
       local decoded, next_position_or_error = decode_escape(text, position)
       if not decoded then
@@ -177,6 +217,7 @@ local function read_string_token(text, start_position)
   return nil, format_error(text, start_position, "unterminated string")
 end
 
+--- Converts number text to a number, ignoring a float `f` suffix.
 ---@param source string
 ---@return number?
 local function parse_number_source(source)
@@ -185,9 +226,11 @@ local function parse_number_source(source)
   return tonumber(without_suffix)
 end
 
+--- Reads a number token, including signed exponents.
 ---@param text string
 ---@param start_position integer
----@return PrototextToken?, integer|string
+---@return PrototextToken? token
+---@return integer|string next_position_or_error
 local function read_number_token(text, start_position)
   local word = text:match("^[%-+]?[%d%.][%w%.]*", start_position)
   if word and word:find("[eE]$") then
@@ -202,9 +245,11 @@ local function read_number_token(text, start_position)
   return { kind = "number", value = value, source = word, position = start_position }, start_position + #word
 end
 
+--- Reads an identifier or a special float such as `-inf`.
 ---@param text string
 ---@param start_position integer
----@return PrototextToken?, integer|string
+---@return PrototextToken? token
+---@return integer|string next_position_or_error
 local function read_word_token(text, start_position)
   local sign, word = text:match("^([%-+]?)([%a_][%w_%.]*)", start_position)
   local source = sign .. word
@@ -220,9 +265,11 @@ local function read_word_token(text, start_position)
   return { kind = "identifier", value = word, source = word, position = start_position }, start_position + #word
 end
 
+--- Reads the token at a position.
 ---@param text string
 ---@param position integer
----@return PrototextToken?, integer|string
+---@return PrototextToken? token
+---@return integer|string next_position_or_error
 local function read_token(text, position)
   local character = text:sub(position, position)
   if SYMBOLS[character] then
@@ -237,8 +284,10 @@ local function read_token(text, position)
   return nil, format_error(text, position, "unexpected character '" .. character .. "'")
 end
 
+--- Splits text into tokens, terminated by an `end` token.
 ---@param text string
----@return PrototextToken[]?, string?
+---@return PrototextToken[]? tokens
+---@return string? error
 local function tokenize(text)
   local tokens = {}
   local position = skip_whitespace_and_comments(text, 1)
@@ -256,18 +305,21 @@ local function tokenize(text)
   return tokens
 end
 
+--- Creates a message.
 ---@param entries PrototextEntry[]?
 ---@return PrototextMessage
 function Prototext.message(entries)
   return { kind = "message", entries = entries or {} }
 end
 
+--- Creates a string scalar; it has no source text, so it is serialized escaped.
 ---@param value string
 ---@return PrototextScalar
 function Prototext.string_scalar(value)
   return { kind = "scalar", type = "string", value = value }
 end
 
+--- Converts a value token to a scalar; `true` and `false` become booleans.
 ---@param token PrototextToken
 ---@return PrototextScalar
 local function scalar_from_token(token)
@@ -277,49 +329,75 @@ local function scalar_from_token(token)
   return { kind = "scalar", type = token.kind, value = token.value, source = token.source }
 end
 
+--- Parses tokens into the root message.
 ---@param text string
 ---@param tokens PrototextToken[]
----@return PrototextMessage?, string?
+---@return PrototextMessage? message
+---@return string? error
 local function parse_tokens(text, tokens)
   local index = 1
 
+  --- Returns the token at the cursor.
+  ---@return PrototextToken
   local function current_token()
     return tokens[index]
   end
 
+  --- Returns the token at the cursor and moves past it.
+  ---@return PrototextToken
   local function advance()
     local token = tokens[index]
     index = index + 1
     return token
   end
 
+  --- Returns a parse error located at a token.
+  ---@param token PrototextToken
+  ---@param message string
+  ---@return nil
+  ---@return string error
   local function fail(token, message)
     return nil, format_error(text, token.position, message)
   end
 
+  --- Checks whether a token is the given symbol.
+  ---@param token PrototextToken
+  ---@param symbol string
+  ---@return boolean
   local function is_symbol(token, symbol)
     return token.kind == "symbol" and token.value == symbol
   end
 
+  --- Declared ahead: messages nest recursively.
   local parse_message_body
 
+  --- Parses a scalar; adjacent strings are concatenated.
+  ---@return PrototextScalar? scalar
+  ---@return string? error
   local function parse_scalar()
     local token = advance()
     if token.kind == "string" then
       local values = { token.value }
       local sources = { token.source }
+      local has_raw_line_break = token.has_raw_line_break
       while current_token().kind == "string" do
         local continuation = advance()
         values[#values + 1] = continuation.value
         sources[#sources + 1] = continuation.source
+        has_raw_line_break = has_raw_line_break or continuation.has_raw_line_break
       end
-      return { kind = "scalar", type = "string", value = table.concat(values), source = table.concat(sources, " ") }
+      -- Source with a raw line break is dropped so the string is serialized escaped.
+      local source = not has_raw_line_break and table.concat(sources, " ") or nil
+      return { kind = "scalar", type = "string", value = table.concat(values), source = source }
     elseif token.kind == "number" or token.kind == "identifier" then
       return scalar_from_token(token)
     end
     return fail(token, "expected a value, found '" .. token.source .. "'")
   end
 
+  --- Parses a `{ ... }` or `< ... >` message.
+  ---@return PrototextMessage? message
+  ---@return string? error
   local function parse_nested_message()
     local opening = advance()
     local closing = CLOSING_SYMBOLS[opening.value]
@@ -334,6 +412,9 @@ local function parse_tokens(text, tokens)
     return message
   end
 
+  --- Parses a nested message or a scalar.
+  ---@return (PrototextScalar|PrototextMessage)? value
+  ---@return string? error
   local function parse_value()
     local token = current_token()
     if is_symbol(token, "{") or is_symbol(token, "<") then
@@ -342,6 +423,11 @@ local function parse_tokens(text, tokens)
     return parse_scalar()
   end
 
+  --- Parses a `[ ... ]` list, appending one entry per value.
+  ---@param key string
+  ---@param entries PrototextEntry[]
+  ---@return true? parsed
+  ---@return string? error
   local function parse_list(key, entries)
     advance()
     if is_symbol(current_token(), "]") then
@@ -363,6 +449,10 @@ local function parse_tokens(text, tokens)
     end
   end
 
+  --- Parses one field and appends it to the entries.
+  ---@param entries PrototextEntry[]
+  ---@return true? parsed
+  ---@return string? error
   local function parse_entry(entries)
     local key_token = advance()
     if key_token.kind ~= "identifier" then
@@ -392,6 +482,10 @@ local function parse_tokens(text, tokens)
     return fail(token, "expected ':' or '{' after '" .. key_token.value .. "'")
   end
 
+  --- Parses entries up to the closing symbol, or to the end of text for the root.
+  ---@param closing string?
+  ---@return PrototextMessage? message
+  ---@return string? error
   parse_message_body = function(closing)
     local entries = {}
     while true do
@@ -417,8 +511,10 @@ local function parse_tokens(text, tokens)
   return parse_message_body(nil)
 end
 
+--- Parses protobuf text; malformed text gives a `line N: ...` error.
 ---@param text string
----@return PrototextMessage?, string?
+---@return PrototextMessage? message
+---@return string? error
 function Prototext.parse(text)
   local tokens, tokenize_error = tokenize(text or "")
   if not tokens then
@@ -427,6 +523,7 @@ function Prototext.parse(text)
   return parse_tokens(text or "", tokens)
 end
 
+--- Formats a byte as a three-digit octal escape.
 ---@param byte_value integer
 ---@return string
 local function octal_escape(byte_value)
@@ -436,6 +533,7 @@ local function octal_escape(byte_value)
   return "\\" .. hundreds .. tens .. units
 end
 
+--- Escapes a string like protobuf's printer: C escapes, octal for other non-printable bytes.
 ---@param value string
 ---@return string
 function Prototext.escape_string(value)
@@ -454,6 +552,7 @@ function Prototext.escape_string(value)
   return table.concat(parts)
 end
 
+--- Serializes a scalar, preferring its source text.
 ---@param scalar PrototextScalar
 ---@return string
 local function serialize_scalar(scalar)
@@ -467,6 +566,7 @@ local function serialize_scalar(scalar)
   return tostring(scalar.value)
 end
 
+--- Appends the serialized lines of a message's entries.
 ---@param message PrototextMessage
 ---@param indentation string
 ---@param lines string[]
@@ -482,6 +582,7 @@ local function append_message_lines(message, indentation, lines)
   end
 end
 
+--- Serializes a message to protobuf text.
 ---@param message PrototextMessage
 ---@return string
 function Prototext.serialize(message)
@@ -490,6 +591,7 @@ function Prototext.serialize(message)
   return table.concat(lines)
 end
 
+--- Returns all values of a field.
 ---@param message PrototextMessage
 ---@param key string
 ---@return (PrototextScalar|PrototextMessage)[]
@@ -503,6 +605,7 @@ function Prototext.values(message, key)
   return values
 end
 
+--- Returns the message values of a field.
 ---@param message PrototextMessage
 ---@param key string
 ---@return PrototextMessage[]
@@ -516,6 +619,7 @@ function Prototext.messages(message, key)
   return messages
 end
 
+--- Returns the decoded value of a field's first scalar.
 ---@param message PrototextMessage
 ---@param key string
 ---@return any
@@ -528,6 +632,7 @@ function Prototext.scalar_value(message, key)
   return nil
 end
 
+--- Checks whether a message has a field.
 ---@param message PrototextMessage
 ---@param key string
 ---@return boolean
@@ -540,6 +645,7 @@ function Prototext.has_key(message, key)
   return false
 end
 
+--- Compares two values structurally, ignoring scalar source text.
 ---@param first PrototextScalar|PrototextMessage
 ---@param second PrototextScalar|PrototextMessage
 ---@return boolean
@@ -560,6 +666,7 @@ function Prototext.equal(first, second)
   return true
 end
 
+--- Returns the position of a field in a field order.
 ---@param field_order string[]?
 ---@param key string
 ---@return integer?
@@ -572,6 +679,7 @@ local function field_order_index(field_order, key)
   return nil
 end
 
+--- Returns where a new field goes to keep the field order; unordered fields go last.
 ---@param entries PrototextEntry[]
 ---@param key string
 ---@param field_order string[]?
@@ -595,6 +703,7 @@ local function insertion_position(entries, key, field_order)
   return after_preceding_field or before_following_field or #entries + 1
 end
 
+--- Returns a copy with a field's values replaced, in place of the first occurrence or by field order.
 ---@param message PrototextMessage
 ---@param key string
 ---@param values (PrototextScalar|PrototextMessage)[]
@@ -604,6 +713,7 @@ function Prototext.with_values(message, key, values, field_order)
   local entries = {}
   local inserted = false
 
+  --- Appends the new values to the entries.
   local function insert_values()
     for _, value in ipairs(values) do
       entries[#entries + 1] = { key = key, value = value }
@@ -639,6 +749,7 @@ function Prototext.with_values(message, key, values, field_order)
   return Prototext.message(result)
 end
 
+--- Returns a copy with a field set to a single value.
 ---@param message PrototextMessage
 ---@param key string
 ---@param value PrototextScalar|PrototextMessage
@@ -648,6 +759,7 @@ function Prototext.with_value(message, key, value, field_order)
   return Prototext.with_values(message, key, { value }, field_order)
 end
 
+--- Returns a copy without a field.
 ---@param message PrototextMessage
 ---@param key string
 ---@return PrototextMessage
