@@ -1,8 +1,10 @@
--- Defold Handoff editor commands: paste a clipboard GUI fragment into the opened .gui file or as a new file.
--- Imperative shell: clipboard, files and dialogs; merging is in gui_paste.lua.
+-- Defold Handoff editor commands: paste clipboard GUI nodes or game objects into the opened file or as a new file, or update pasted ones.
+-- Imperative shell: clipboard, files and dialogs; merging is in gui_paste.lua and collection_paste.lua.
 
 local Prototext = require("defold_handoff_paste_prototext.prototext")
 local GuiPaste = require("defold_handoff_paste_prototext.gui_paste")
+local CollectionPaste = require("defold_handoff_paste_prototext.collection_paste")
+local Hierarchy = require("defold_handoff_paste_prototext.hierarchy")
 
 --- Dialog title and console message prefix.
 local DIALOG_TITLE = "Defold Handoff"
@@ -10,8 +12,14 @@ local DIALOG_TITLE = "Defold Handoff"
 --- Stripped from the start of clipboard text.
 local UTF8_BYTE_ORDER_MARK = "\239\187\191"
 
---- Shown when the Outline paste runs without a target .gui file.
-local NO_TARGET_MESSAGE = "No target .gui file. Right-click the root of the .gui file in the Outline, or use Edit > Defold Handoff, then paste again."
+--- Shown when an Outline command runs without a target file.
+local NO_TARGET_MESSAGE = "No target file. Right-click the root of the .gui or .collection file in the Outline, or use Edit > Defold Handoff, then try again."
+
+--- Shown when the selected game object belongs to a collection file inside the open collection.
+local INSIDE_COLLECTION_MESSAGE = "The selected game object belongs to another collection file. Open that file to change it."
+
+--- Shown when game objects are pasted at the original position, which only GUI copies have.
+local NO_COLLECTION_POSITION_NOTE = "Copied collections have no original position, so it was pasted at 0, 0."
 
 --- `editor.execute` options that return the output.
 local CAPTURE_OPTIONS = { out = "capture", reload_resources = false }
@@ -19,15 +27,34 @@ local CAPTURE_OPTIONS = { out = "capture", reload_resources = false }
 --- PowerShell command that prints the clipboard as UTF-8.
 local WINDOWS_CLIPBOARD_COMMAND = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw"
 
+--- Outline types of game objects; anything else inside a collection is a component.
+local GAME_OBJECT_TYPES = { ["go"] = true, ["go-reference"] = true, ["collection-reference"] = true }
+
+--- File format the commands can paste into.
+---@class PasteFormat
+---@field extension string
+---@field label string For messages.
+---@field module table GuiPaste or CollectionPaste.
+
+--- Supported formats.
+---@type table<string, PasteFormat>
+local FORMATS = {
+  gui = { extension = ".gui", label = "GUI nodes", module = GuiPaste },
+  collection = { extension = ".collection", label = "game objects", module = CollectionPaste },
+}
+
+--- Changes a parsed file; returns the new content and its message for the user, or nil and an error.
+---@alias FileChange fun(scene: PrototextMessage, fragment: PrototextMessage, selected_id: string?, format: PasteFormat, clipboard_text: string): PrototextMessage?, string
+
 --- Options the editor passes to command callbacks.
 ---@class EditorCommandOptions
 ---@field selection any Selected resource or outline node.
 
 --- Editor script module.
 ---@class defold_handoff_paste_prototext
----@field opened_gui_file string? Paste target, set by Edit > Defold Handoff.
+---@field opened_file string? Paste target, for editors that do not tell which file the selection is in (before 1.12.3).
 local M = {
-  opened_gui_file = nil
+  opened_file = nil
 }
 
 --- Prints a message and shows it in a dialog when `editor.ui` is available.
@@ -158,9 +185,23 @@ local function read_clipboard()
   return text
 end
 
---- Reads the clipboard and parses it as a GUI fragment with at least one node.
+--- Returns the format of a parsed clipboard, or nil if it has nothing to paste.
+---@param fragment PrototextMessage
+---@return PasteFormat?
+local function detect_format(fragment)
+  local format = nil
+  if #Prototext.messages(fragment, "nodes") > 0 then
+    format = FORMATS.gui
+  elseif CollectionPaste.is_collection(fragment) then
+    format = FORMATS.collection
+  end
+  return format
+end
+
+--- Reads the clipboard and parses it as a fragment of a supported format.
 ---@return string? text
 ---@return PrototextMessage|string fragment_or_error
+---@return PasteFormat? format
 local function read_clipboard_fragment()
   local text, clipboard_error = read_clipboard()
   if not text then
@@ -168,36 +209,97 @@ local function read_clipboard_fragment()
   end
   local fragment, parse_error = Prototext.parse(text)
   if not fragment then
-    return nil, "The clipboard does not contain a Defold GUI fragment (" .. parse_error .. ")."
+    return nil, "The clipboard does not contain anything from Defold Handoff (" .. parse_error .. ")."
   end
-  if #Prototext.messages(fragment, "nodes") == 0 then
-    return nil, "The clipboard does not contain any GUI nodes."
+  local format = detect_format(fragment)
+  if not format then
+    return nil, "The clipboard does not contain any GUI nodes or game objects."
   end
-  return text, fragment
+  return text, fragment, format
 end
 
---- Remembers the selected resource as the paste target if it is a .gui file; outline nodes without a path keep the target.
----@param options EditorCommandOptions
-local function resolve_opened_gui_file(options)
-  if (editor.can_get(options.selection, "path")) then
-    local path = editor.get(options.selection, "path")
-    if has_extension(path, ".gui") then
-      M.opened_gui_file = path
-    else
-      M.opened_gui_file = nil
+--- Returns the format of a file, by its extension.
+---@param path string?
+---@return PasteFormat?
+local function find_file_format(path)
+  local file_format = nil
+  for _, format in pairs(FORMATS) do
+    if has_extension(path, format.extension) then
+      file_format = format
     end
   end
+  return file_format
 end
 
---- Returns the id of the selected outline node, if any.
----@param selection any
----@return string?
-local function selected_node_id(selection)
-  if not editor.can_get(selection, "id") then
-    return nil
+--- Returns a property of an outline item, or nil if it has none.
+---@param item any
+---@param property string
+---@return any
+local function get_property(item, property)
+  return editor.can_get(item, property) and editor.get(item, property) or nil
+end
+
+--- Returns the outline's root item: the opened file. Before Defold 1.12.3 it is the item itself.
+---@param item any
+---@return any
+local function find_outline_root(item)
+  local root = item
+  local parent = get_property(root, "parent")
+  while parent do
+    root = parent
+    parent = get_property(root, "parent")
   end
-  local id = editor.get(selection, "id")
+  return root
+end
+
+--- Remembers the file the selection is in as the target. A selected file of another kind clears it; items that do not tell their file keep it.
+---@param options EditorCommandOptions
+local function resolve_opened_file(options)
+  local root = find_outline_root(options.selection)
+  local path = get_property(root, "path")
+  local is_file_root = path ~= nil and get_property(root, "id") == nil
+  if is_file_root then
+    M.opened_file = find_file_format(path) and path or nil
+  end
+end
+
+--- Returns the id of an outline item, if any.
+---@param item any
+---@return string?
+local function item_id(item)
+  local id = get_property(item, "id")
   return (type(id) == "string" and id ~= "") and id or nil
+end
+
+--- Returns the selected game object's id; for a component, that of its game object.
+---@param selection any
+---@return string? id
+---@return string? error
+local function selected_game_object_id(selection)
+  local item = selection
+  if item_id(item) and not GAME_OBJECT_TYPES[get_property(item, "type")] then
+    item = get_property(item, "parent") or item
+  end
+  local ancestor = get_property(item, "parent")
+  while ancestor do
+    if get_property(ancestor, "type") == "collection-reference" then
+      return nil, INSIDE_COLLECTION_MESSAGE
+    end
+    ancestor = get_property(ancestor, "parent")
+  end
+  return item_id(item)
+end
+
+--- Returns the id of the selected node or game object; nil at the file's root.
+---@param selection any
+---@param format PasteFormat
+---@return string? id
+---@return string? error
+local function resolve_selected_id(selection, format)
+  if format == FORMATS.collection then
+    return selected_game_object_id(selection)
+  end
+  return item_id(selection)
 end
 
 --- Formats renames as sorted report lines.
@@ -212,18 +314,61 @@ local function describe_renames(renames)
   return lines
 end
 
---- Writes the clipboard fragment to a new .gui file next to the selected resource.
+--- Returns the message shown after a paste, or an empty string if there is nothing to tell.
+---@param report PasteReport
+---@param format PasteFormat
+---@param placement_note string?
+---@return string
+local function describe_paste(report, format, placement_note)
+  local notes = describe_renames(report.renames)
+  for _, warning in ipairs(report.warnings) do
+    notes[#notes + 1] = warning
+  end
+  notes[#notes + 1] = placement_note
+  local message = ""
+  if #notes > 0 then
+    message = "Pasted " .. report.pasted_count .. " " .. format.label .. ".\n\n" .. table.concat(notes, "\n")
+  end
+  return message
+end
+
+--- Returns the message shown after an update.
+---@param report UpdateReport
+---@return string
+local function describe_update(report)
+  local lines = { "Updated " .. #report.updated_ids .. ", added " .. #report.added_ids .. ", already up to date " .. report.unchanged_count .. "." }
+  if #report.updated_ids > 0 then
+    lines[#lines + 1] = "Updated: " .. Hierarchy.format_ids(report.updated_ids)
+  end
+  if #report.added_ids > 0 then
+    lines[#lines + 1] = "Added: " .. Hierarchy.format_ids(report.added_ids)
+  end
+  if #report.unmatched_ids > 0 then
+    lines[#lines + 1] = "Kept, not in the Figma copy: " .. Hierarchy.format_ids(report.unmatched_ids)
+  end
+  for _, notes in ipairs({ describe_renames(report.renames), report.warnings }) do
+    for _, note in ipairs(notes) do
+      lines[#lines + 1] = note
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+--- Writes the clipboard fragment to a new file next to the selected resource.
 ---@param options EditorCommandOptions
 local function paste_as_new_file(options)
-  local clipboard_text, fragment_or_error = read_clipboard_fragment()
+  local clipboard_text, fragment_or_error, format = read_clipboard_fragment()
   if not clipboard_text then
     show_message(fragment_or_error)
     return
   end
 
-  local directory = resolve_directory(editor.get(options.selection, "path"))
-  local file_name = GuiPaste.unique_file_name(GuiPaste.suggest_file_name(fragment_or_error), function(candidate)
-    return file_attributes(join_resource_path(directory, candidate)).exists
+  local selected_path = editor.get(options.selection, "path")
+  local directory = resolve_directory(selected_path)
+  local base_name = format.module.suggest_file_name(fragment_or_error)
+  local file_name = GuiPaste.unique_file_name(base_name, format.extension, function(candidate)
+    local candidate_path = join_resource_path(directory, candidate)
+    return file_attributes(candidate_path).exists
   end)
   local resource_path = join_resource_path(directory, file_name)
 
@@ -233,86 +378,134 @@ local function paste_as_new_file(options)
   end
 end
 
---- Pastes the clipboard fragment under the selected node of the opened .gui file; writes only a verified result.
+--- Reads and parses a project file, after saving the editor's changes to it.
+---@param resource_path string
+---@return PrototextMessage? scene
+---@return string? error
+local function read_scene(resource_path)
+  editor.save()
+  local file_text, read_error = read_file(file_attributes(resource_path).path)
+  if not file_text then
+    return nil, "Could not read " .. resource_path .. ": " .. tostring(read_error)
+  end
+  local scene, parse_error = Prototext.parse(file_text)
+  if not scene then
+    return nil, "Could not parse " .. resource_path .. " (" .. parse_error .. "). The file was not changed."
+  end
+  return scene
+end
+
+--- Writes a changed scene if it reads back the same.
+---@param resource_path string
+---@param scene PrototextMessage
+---@return string? error
+local function write_scene(resource_path, scene)
+  local text = Prototext.serialize(scene)
+  local reparsed_scene = Prototext.parse(text)
+  if not reparsed_scene or not Prototext.equal(reparsed_scene, scene) then
+    return "The result did not verify. The file was not changed."
+  end
+  local written, write_error = write_file(file_attributes(resource_path).path, text)
+  if not written then
+    return "Could not write " .. resource_path .. ": " .. tostring(write_error)
+  end
+  editor.save()
+  return nil
+end
+
+--- Applies a change made from the clipboard to the opened file; writes only a verified result.
 ---@param options EditorCommandOptions
----@param at_original_position boolean Move the pasted roots to where they were in Figma.
-local function paste_into_opened_file(options, at_original_position)
-  resolve_opened_gui_file(options)
-  if not M.opened_gui_file then
+---@param change FileChange
+local function change_opened_file(options, change)
+  resolve_opened_file(options)
+  if not M.opened_file then
     show_message(NO_TARGET_MESSAGE)
     return
   end
-  local clipboard_text, fragment_or_error = read_clipboard_fragment()
+  local clipboard_text, fragment_or_error, format = read_clipboard_fragment()
   if not clipboard_text then
     show_message(fragment_or_error)
     return
   end
-
-  local parent_id = selected_node_id(options.selection)
-  local fragment = fragment_or_error
-  local placement_note = nil
-  if at_original_position then
-    local original_offset = GuiPaste.read_original_offset(clipboard_text)
-    fragment, placement_note = GuiPaste.place_at_original_position(fragment_or_error, original_offset, parent_id)
-  end
-
-  editor.save()
-  local file_path = file_attributes(M.opened_gui_file).path
-  local file_text, read_error = read_file(file_path)
-  if not file_text then
-    show_message("Could not read " .. M.opened_gui_file .. ": " .. tostring(read_error))
+  if find_file_format(M.opened_file) ~= format then
+    show_message("The clipboard contains " .. format.label .. ", which do not fit into " .. M.opened_file .. ".")
     return
   end
-
-  local scene, parse_error = Prototext.parse(file_text)
+  local selected_id, selection_error = resolve_selected_id(options.selection, format)
+  if selection_error then
+    show_message(selection_error)
+    return
+  end
+  local scene, scene_error = read_scene(M.opened_file)
   if not scene then
-    show_message("Could not parse " .. M.opened_gui_file .. " (" .. parse_error .. "). The file was not changed.")
+    show_message(scene_error)
     return
   end
 
-  local updated_scene, report_or_error = GuiPaste.paste(scene, fragment, parent_id)
+  local changed_scene, message = change(scene, fragment_or_error, selected_id, format, clipboard_text)
+  if not changed_scene then
+    message = message .. "\nThe file was not changed."
+  elseif changed_scene ~= scene then
+    message = write_scene(M.opened_file, changed_scene) or message
+  end
+  if message ~= "" then
+    show_message(message)
+  end
+end
+
+--- Pastes the fragment under the selected item, at the clipboard's positions.
+---@type FileChange
+local function paste_fragment(scene, fragment, selected_id, format)
+  local pasted_scene, report_or_error = format.module.paste(scene, fragment, selected_id)
+  if not pasted_scene then
+    return nil, report_or_error
+  end
+  return pasted_scene, describe_paste(report_or_error, format, nil)
+end
+
+--- Pastes the fragment under the selected item, where it was in Figma.
+---@type FileChange
+local function paste_fragment_at_original_position(scene, fragment, selected_id, format, clipboard_text)
+  local placed_fragment = fragment
+  local placement_note = NO_COLLECTION_POSITION_NOTE
+  if format == FORMATS.gui then
+    local original_offset = GuiPaste.read_original_offset(clipboard_text)
+    placed_fragment, placement_note = GuiPaste.place_at_original_position(fragment, original_offset, selected_id)
+  end
+  local pasted_scene, report_or_error = format.module.paste(scene, placed_fragment, selected_id)
+  if not pasted_scene then
+    return nil, report_or_error
+  end
+  return pasted_scene, describe_paste(report_or_error, format, placement_note)
+end
+
+--- Updates the selected item and what is under it from the fragment. An unchanged file is not written.
+---@type FileChange
+local function update_from_fragment(scene, fragment, selected_id, format)
+  local updated_scene, report_or_error = format.module.update(scene, fragment, selected_id)
   if not updated_scene then
-    show_message(report_or_error .. "\nThe file was not changed.")
-    return
+    return nil, report_or_error
   end
-
-  local updated_text = Prototext.serialize(updated_scene)
-  local reparsed_scene = Prototext.parse(updated_text)
-  local expected_node_count = #Prototext.messages(scene, "nodes") + report_or_error.pasted_count
-  if not reparsed_scene or #Prototext.messages(reparsed_scene, "nodes") ~= expected_node_count then
-    show_message("The pasted result did not verify. The file was not changed.")
-    return
-  end
-
-  local written, write_error = write_file(file_path, updated_text)
-  if not written then
-    show_message("Could not write " .. M.opened_gui_file .. ": " .. tostring(write_error))
-    return
-  end
-  editor.save()
-
-  local notes = describe_renames(report_or_error.renames)
-  for _, warning in ipairs(report_or_error.warnings) do
-    notes[#notes + 1] = warning
-  end
-  if placement_note then
-    notes[#notes + 1] = placement_note
-  end
-  if #notes > 0 then
-    show_message("Pasted " .. report_or_error.pasted_count .. " nodes.\n\n" .. table.concat(notes, "\n"))
-  end
+  local result = Prototext.equal(updated_scene, scene) and scene or updated_scene
+  return result, describe_update(report_or_error)
 end
 
 --- Handles the Outline paste: pasted roots keep the clipboard positions.
 ---@param options EditorCommandOptions
 local function on_paste(options)
-  paste_into_opened_file(options, false)
+  change_opened_file(options, paste_fragment)
 end
 
 --- Handles the Outline paste at the original position: pasted roots go where they were in Figma.
 ---@param options EditorCommandOptions
 local function on_paste_at_original_position(options)
-  paste_into_opened_file(options, true)
+  change_opened_file(options, paste_fragment_at_original_position)
+end
+
+--- Handles the Outline update: the pasted nodes or game objects take the design's changes.
+---@param options EditorCommandOptions
+local function on_update(options)
+  change_opened_file(options, update_from_fragment)
 end
 
 --- Returns the editor commands.
@@ -320,7 +513,7 @@ end
 function M.get_commands()
   return {
     {
-      label = "Paste from Defold Handoff as a New GUI File",
+      label = "Paste from Defold Handoff as a New File",
       locations = { "Assets" },
       query = {
         selection = { type = "resource", cardinality = "one" }
@@ -353,17 +546,28 @@ function M.get_commands()
       run = on_paste_at_original_position
     },
     {
+      label = "Update from Defold Handoff",
+      locations = { "Outline" },
+      query = {
+        selection = { type = "outline", cardinality = "one" }
+      },
+      active = function(options)
+        return true
+      end,
+      run = on_update
+    },
+    {
       label = "Defold Handoff",
       locations = { "Edit" },
       query = {
         selection = { type = "outline", cardinality = "one" }
       },
       active = function(options)
-        resolve_opened_gui_file(options)
+        resolve_opened_file(options)
         return true
       end,
       run = function(options)
-        resolve_opened_gui_file(options)
+        resolve_opened_file(options)
       end
     },
   }

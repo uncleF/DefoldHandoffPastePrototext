@@ -28,6 +28,9 @@ local Prototext = {}
 ---@field position integer
 ---@field has_raw_line_break boolean?
 
+--- Largest difference between numbers that count as equal; Handoff writes three decimals.
+local NUMBER_TOLERANCE = 0.001
+
 --- Indentation per nesting level in serialized output.
 local INDENTATION = "  "
 
@@ -326,6 +329,20 @@ function Prototext.string_scalar(value)
   return { kind = "scalar", type = "string", value = value }
 end
 
+--- Creates a string scalar for embedded protobuf text, one quoted string per line like Defold writes it.
+---@param value string
+---@return PrototextScalar
+function Prototext.embedded_text_scalar(value)
+  local sources = {}
+  for line in value:gmatch("[^\n]*\n?") do
+    if line ~= "" then
+      sources[#sources + 1] = '"' .. Prototext.escape_string(line) .. '"'
+    end
+  end
+  local source = #sources > 0 and table.concat(sources, "\n") or '""'
+  return { kind = "scalar", type = "string", value = value, source = source }
+end
+
 --- Converts a value token to a scalar; `true` and `false` become booleans.
 ---@param token PrototextToken
 ---@return PrototextScalar
@@ -393,8 +410,8 @@ local function parse_tokens(text, tokens)
         sources[#sources + 1] = continuation.source
         has_raw_line_break = has_raw_line_break or continuation.has_raw_line_break
       end
-      -- Source with a raw line break is dropped so the string is serialized escaped.
-      local source = not has_raw_line_break and table.concat(sources, " ") or nil
+      -- Source with a raw line break is dropped so the string is serialized escaped; adjacent strings stay on their own lines.
+      local source = not has_raw_line_break and table.concat(sources, "\n") or nil
       return { kind = "scalar", type = "string", value = table.concat(values), source = source }
     elseif token.kind == "number" or token.kind == "identifier" then
       return scalar_from_token(token)
@@ -561,10 +578,12 @@ end
 
 --- Serializes a scalar, preferring its source text.
 ---@param scalar PrototextScalar
+---@param indentation string Put before the lines of a string split into adjacent strings.
 ---@return string
-local function serialize_scalar(scalar)
+local function serialize_scalar(scalar, indentation)
   if scalar.source then
-    return scalar.source
+    local indented_source = scalar.source:gsub("\n", "\n" .. indentation)
+    return indented_source
   elseif scalar.type == "string" then
     return '"' .. Prototext.escape_string(tostring(scalar.value)) .. '"'
   elseif scalar.type == "bool" then
@@ -580,7 +599,7 @@ end
 local function append_message_lines(message, indentation, lines)
   for _, entry in ipairs(message.entries) do
     if entry.value.kind == "scalar" then
-      lines[#lines + 1] = indentation .. entry.key .. ": " .. serialize_scalar(entry.value) .. "\n"
+      lines[#lines + 1] = indentation .. entry.key .. ": " .. serialize_scalar(entry.value, indentation) .. "\n"
     else
       lines[#lines + 1] = indentation .. entry.key .. " {\n"
       append_message_lines(entry.value, indentation .. INDENTATION, lines)
@@ -671,6 +690,17 @@ function Prototext.equal(first, second)
     end
   end
   return true
+end
+
+--- Compares two decoded values; numbers may differ by rounding.
+---@param first string|number|boolean
+---@param second string|number|boolean
+---@return boolean
+function Prototext.is_value_equal(first, second)
+  if type(first) == "number" and type(second) == "number" then
+    return math.abs(first - second) <= NUMBER_TOLERANCE
+  end
+  return first == second
 end
 
 --- Returns the position of a field in a field order.
