@@ -1,5 +1,6 @@
 [project]
 title = Defold Handoff Paste Prototext
+version = 1.0.0
 
 [library]
 include_dirs = defold_handoff_paste_prototext
